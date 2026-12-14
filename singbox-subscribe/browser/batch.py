@@ -21,8 +21,7 @@ launch_persistent_context нельзя запускать дважды на од
 --------
 * блокировка картинок, шрифтов и стилей — на распознавание «приложение или
   заглушка» они не влияют (замерено 5.25 с -> 4.55 с на страницу);
-* кэш вердикта по серверу: у разных конфигов одного VPN общий выходной IP,
-  и второй раз платить за ту же страницу незачем.
+* вердикты запрашиваются у хранилища пакетом по нормализованным ключам.
 
 Секреты
 -------
@@ -153,7 +152,7 @@ def load_login_state(service: str):
 def check_batch(service_name: str, targets, *, workers: int = DEFAULT_WORKERS,
                 attempts: int = DEFAULT_ATTEMPTS, timeout_ms: int = 25_000,
                 wait_seconds: float | None = None,
-                cache=None, log=None, state=None) -> dict:
+                cache=None, log=None, state=None, cached_results=None) -> dict:
     """Проверяет список целей. targets: [(line, "127.0.0.1:port"), ...].
 
     Возвращает {line: {verdict, reason, elapsed, attempts}}.
@@ -175,9 +174,12 @@ def check_batch(service_name: str, targets, *, workers: int = DEFAULT_WORKERS,
         if log is not None:
             log(msg)
 
+    targets = list(targets)
+    if cached_results is None:
+        cached_results = cache.get_many(line for line, _ in targets) if cache is not None else {}
     todo = []
     for line, proxy in targets:
-        cached = cache.get(line) if cache is not None else None
+        cached = cached_results.get(line)
         if cached is not None:
             results[line] = dict(cached, from_cache=True)
         else:

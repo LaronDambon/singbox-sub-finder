@@ -8,11 +8,11 @@ def parse(data):
     info = info.split('#', 1)[0]
     try:
         proxy_str = tool.b64Decode(info).decode('utf-8')
-    except:
+    except ValueError:
         proxy_str = info
     i = 0
     parts = proxy_str.split(':')
-    if len(parts) == 5: #fuck
+    if len(parts) == 5:
         i = 1
         next_part, _, proxy_str = proxy_str.partition('=')
         parts.append(proxy_str)
@@ -33,7 +33,7 @@ def parse(data):
     if i == 0:
         node['password'] = tool.b64Decode(password_params[0]).decode('utf-8')
         params = password_params[1].split('&')
-    else: #fuck
+    else:
         node['password'] = tool.b64Decode(password_params[0].split('remarks')[0]).decode('utf-8')
         params = password_params[-1].split(password_params[0].split('remarks')[0])[-1].split('&')
     pdict = {'obfsparam':'obfs_param','protoparam':'protocol_param','remarks':'tag'}

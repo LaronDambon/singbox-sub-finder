@@ -1,168 +1,92 @@
 # Конфигурация
 
-Настройки разделены на две части: **обычные** — в `config.yaml`, **секреты** — в
-`.env`. Это не стилистическое деление: `config.yaml` коммитится и читается
-человеком, `.env` лежит под `.gitignore` и содержит только то, что нельзя
-показывать.
+Обычные настройки задаются в `user/config.yaml`. Параметры командной строки действуют на текущий запуск и имеют приоритет над YAML. Пропущенные поля берутся из [схемы](../singbox-subscribe/config/config.py). Секреты берутся из окружения процесса и `user/.env`, с приоритетом окружения.
 
-## config.yaml
+```sh
+python start.py config init      # создать файл с пояснениями
+python start.py config show      # показать значения и источники, скрыть токены
+python start.py config export    # вывести шаблон с умолчаниями
+```
 
-Лежит в корне репозитория. Настройки сгруппированы по инструментам, у каждой
-есть описание, единица измерения и значение по умолчанию:
+`config init --force` полностью заменяет YAML. Для редактирования отдельного поля откройте существующий файл. Изменения вступают в силу после перезапуска.
+
+## Каталог данных
+
+По умолчанию используется `user/` в корне проекта. Чтобы заменить его, задайте `SINGBOX_USER_DIR` до запуска Python. Для службы удобно указать абсолютный путь вне репозитория. Если выбран другой каталог внутри репозитория, добавьте его в локальные исключения Git.
+
+```text
+user/
+  config.yaml                         настройки запуска
+  .env                                секреты, если нужны
+  config/subs/urls.json               источники подписок
+  config/templates/                   шаблоны генерации
+  config/reachability_targets.json    правила проверки целей
+  config/service_checks.json          правила проверок сервисов
+  config/*test_template.json          шаблоны батчей
+  checkers/                           дополнительные модули Python
+  source/servers.db                   SQLite, очереди и кэш вердиктов
+  source/downloaded/                  локальные копии подписок
+  output/whitelist.txt                список доступных серверов
+  logs/                               журналы
+```
+
+Относительные пути к данным в YAML считаются от каталога пользователя. `singbox.path` считается от корня проекта и принимает имя файла или папку поставки. Путь в `--db` задаётся от текущей рабочей папки. Абсолютные пути сохраняются. При первой инициализации программа копирует [образцы](../singbox-subscribe/defaults/) и ставит отметку `.initialized`. Собственные изменения в копиях сохраняются при обновлении.
+
+## Основные параметры
 
 ```yaml
 singbox:
+  enabled_checkers: [url_probe, reachability]
+  check_workers: 2
+  verdict_ttl_hours: 6
   checkers:
-    reachability:          # до каких целевых сайтов дозванивается прокси
+    url_probe:
+      batch_size: 100
+    reachability:
       urls_file: config/reachability_targets.json
-      concurrency: 8       # сколько прокси обрабатывать параллельно
-      max_ping_ms: 500     # максимальный TTFB, мс
-      timeout: 6.0         # таймаут одного целевого запроса, сек
+pipeline:
+  interval: 1800
+  preflight: true
+  discovery: true
+  download_concurrency: 6
+  custom_checkers_dir: checkers
+  export_lists: true
+  drain_timeout: 0
+  deploy_timeout: 900
+  deploy_http_timeout: 60
 ```
 
-Группа — это инструмент: настройки одного чекера лежат в
-`singbox.checkers.<имя>`, общее ядро — в `singbox`. Значения по умолчанию уже
-рабочие, поэтому файл нужен только чтобы переопределить нужное.
+`pipeline.interval` задаёт паузу после цикла при запуске без аргументов. `pipeline.drain_timeout` ограничивает ожидание опустошения очереди. `pipeline.deploy_timeout` ограничивает ожидание публикации, `pipeline.deploy_http_timeout` задаёт таймаут чтения HTTP-ответа. Нулевой `drain_timeout` или `deploy_timeout` снимает соответствующий лимит. Уже начатая синхронная операция может завершиться в фоне.
 
-Управление файлом:
+## Секреты
 
-```bash
-python -m pipeline config init     # создать config.yaml с комментариями
-python -m pipeline config show     # что действует сейчас и откуда взято
-python -m pipeline config export   # напечатать шаблон в stdout
-```
+В [образце](../.env.example) перечислены переменные `GH_DEPLOY_TOKEN`, `GH_READ_TOKEN`, `GEMINI_API_KEY` и `OPENROUTER_API_KEY`. Заполняйте только те, которые требуются включённым сервисам. Для GitHub используйте ссылки `env:GH_DEPLOY_TOKEN` и `env:GH_READ_TOKEN`. Ссылки в отчёте публикации не содержат токенов. Доступ к приватным файлам требует авторизации.
 
-`show` печатает источник каждого значения и маскирует секреты — им можно
-проверять, почему настройка не применилась.
+## Публикация
 
-Схема настроек — [config/config.py](../singbox-subscribe/config/config.py):
-единственное место, где настройка определена (тип, умолчание, описание,
-секретность). Точка сборки — [settings.py](../singbox-subscribe/config/settings.py).
-
-## .env
-
-Только секреты. Четыре переменные, и ни одна не обязательна сама по себе:
-
-| Переменная | Для чего | Нужна, если |
-|---|---|---|
-| `GH_DEPLOY_TOKEN` | публикация конфига в GitHub (Contents: read+write) | включён GitHub-деплой |
-| `GH_READ_TOKEN` | чтение приватного репозитория с подпиской | подписка приватная |
-| `GEMINI_API_KEY` | проверка доступа к Gemini через API | включён чекер `api_service` |
-| `OPENROUTER_API_KEY` | проверка доступа к OpenRouter через API | включён чекер `api_service` |
-
-`.env.example` в корне — шаблон ровно с этими именами.
-
-В `config.yaml` секретов нет. Если ключ всё же вписать туда, значение не
-применится, а в лог уйдёт предупреждение.
-
-## Приоритет слоёв
-
-От сильного к слабому:
-
-1. аргументы CLI,
-2. системное окружение,
-3. `config.yaml`,
-4. значения по умолчанию из схемы.
-
-`.env` в этом списке **отсутствует**: это не слой настроек, а хранилище
-секретов. Обычная настройка читается только из `config.yaml`, и переменная
-окружения с прежним именем (скажем, `singbox.enabled_checkers` или `log.level`) её не
-перебьёт. Если такие строки остались в вашем `.env` от старой установки — их
-можно удалить, они молча ничего не делают.
-
-## Раскладка: код отдельно, файлы отдельно
-
-Внутри пакета — только исполняемый код. Всё, что пользователь правит или
-накапливает, лежит **рядом** с пакетом, в корне репозитория:
-
-```
-singbox-subs-finder/
-  start.py, config.yaml, .env        точка входа и настройки
-  config/subs/urls.json              список ссылок на подписки
-  config/templates/*.json            шаблоны конфигурации для деплоя
-  config/reachability_targets.json   цели проверки reachability
-  source/servers.db                  центральная база
-  source/merge.txt                   пул проверки
-  output/whitelist.txt               выгрузка живых серверов
-  source/downloaded/                 скачанные подписки
-  logs/                              логи
-  output/                            результат локального деплоя
-  singbox-subscribe/                 ПАКЕТ: только код
-```
-
-Смысл разделения: пакет можно обновлять, не задевая файлы пользователя, а сами
-файлы видно сразу и не надо искать их внутри кода. Пути в `config.yaml`
-записываются **относительно корня репозитория** — `config/templates`, а не
-`singbox-subscribe/config/templates`.
-
-## sing-box
-
-Готовые бинарники лежат в пакете: `singbox-subscribe/sing-box/sing-box` (Linux)
-и `singbox-subscribe/sing-box/sing-box.exe` (Windows).
-
-Путь задаётся настройкой `singbox.path` в `config.yaml`. Принимается и папка
-поставки, и файл напрямую: если указать каталог, бинарник найдётся внутри сам.
-По умолчанию — папка поставки в пакете.
-
-## Деплой
-
-`deploy` — **список независимых блоков**. У каждого свои параметры, и они
-друг от друга не зависят:
+`deploy` принимает список независимых блоков. В сгенерированном шаблоне тот же список находится в `deploy.blocks`. Выберите одну из форм. Пустой список отключает публикацию.
 
 ```yaml
 deploy:
-  - type: github
-    name: main
-    repo: ваш-логин/ваш-репозиторий
-    branch: main
-    path: configs/latest/config.json   # путь файла внутри репозитория
-    token: env:GH_DEPLOY_TOKEN         # литерал или env:ИМЯ / env:ИМЯ:запасное
-    templates: sbc-1.14.json           # файл, папка или список
-    commit_msg: "обновление конфига"
-
   - type: local
-    name: local
-    path: output                       # папка; имя файла = имя шаблона
-    templates: sbc-1.14.json
-
+    path: output
+    templates: all
   - type: whitelist
-    name: whitelist
-    path: output/whitelist.txt
+    path: output/selected.txt
     only_available: true
     min_stable: 0
-    limit: 0
     tags: false
 ```
 
-**Нет блока — нет деплоя.** Отдельного `enabled` нет, как нет и полей
-`source`, `create_repo`, `private`: источник серверов задаётся SQL-запросом
-внутри шаблона (см. [Фильтры](filters.md)).
+Для публикации в GitHub добавьте блок в тот же список и задайте репозиторий, ветку и удалённый путь.
 
-Параметры `templates`:
-
-| Значение | Что берётся |
-|---|---|
-| `sbc-1.14.json` | один файл из `config/templates` |
-| `folder` | все `*.json` из папки |
-| `[a.json, b.json]` | перечисленные файлы |
-| `all` | все шаблоны из `config/templates` |
-
-Токены в `token`/`read_token` можно писать литералом или брать из окружения:
-`env:GH_DEPLOY_TOKEN` или `env:GH_DEPLOY_TOKEN:запасное-значение`.
-
-Блок `whitelist` — не конфиг, а выгрузка: живые серверы из базы построчно.
-Правило простое: `available=1`, `excluded=0`, `stable >= min_stable`.
-`tags: true` дописывает к строкам метки `[openrouter]` и подобные.
-
-Репозиторий и токен по умолчанию пусты — это данные конкретной установки.
-Когда блок `github` есть, а они не заполнены, `preflight` скажет об этом
-прямо.
-
-Ручной запуск деплоя:
-
-```bash
-cd singbox-subscribe
-python deploy_config.py --templates all --local    # в файл, без токенов
-python deploy_config.py --template sbc-1.14.json   # в GitHub
-python deploy_config.py --list-templates           # что вообще есть
+```yaml
+  - type: github
+    repo: owner/repository
+    branch: main
+    path: configs/latest.json
+    token: env:GH_DEPLOY_TOKEN
+    templates: sbc-1.14.json
 ```
+
+`templates` принимает имя, список имён, каталог или `all`. Короткие имена ищутся в `paths.config_template_dir`. Правила отбора серверов описаны в [фильтрах](filters.md). `pipeline.export_lists` управляет штатным списком. Для отключения всей публикации на один цикл используйте `python start.py run --no-export`. В режиме `serve` для выполнения блоков требуется `services.publisher_deploy: true`.

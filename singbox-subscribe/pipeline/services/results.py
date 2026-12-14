@@ -1,17 +1,7 @@
-"""Служба записи: забирает вердикты и переносит их в таблицу серверов.
-
-Проверка не пишет в базу сама. Как только sing-box ответил, вердикт уже
-лежит в очереди результатов, а эта служба забирает и переносит его:
-живой — в живые, мёртвый — в мёртвые, молчавший — обратно в очередь на
-повтор.
-
-Так проверка не ждёт записи и не встаёт колом, когда база занята, а
-выгрузка свежих серверов получает данные сразу после появления.
-"""
+"""Переносит вердикты из очереди результатов в базу серверов."""
 
 from __future__ import annotations
 
-import asyncio
 
 from config.settings import get_settings
 from pipeline.logging_setup import get_logger
@@ -42,9 +32,6 @@ class ResultsService(Service):
         if self.enabled:
             LOGGER.info("Запись результатов: каждые %.0f сек", self.interval or 0)
 
-    def wants_work(self) -> bool:
-        """Не спать, если очередь вердиктов не пуста."""
-        return False
 
     async def run_once(self) -> str:
         if not self.enabled:

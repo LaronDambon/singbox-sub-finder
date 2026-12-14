@@ -29,23 +29,19 @@ import json
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from pathlib import Path
 
 import requests
 
-ROOT = Path(__file__).resolve().parents[1]
-PROJECT_ROOT = ROOT.parent
-
 from config.settings import get_settings
 
-from script.logger_utils import get_project_logger
+from pipeline.logging_setup import get_logger
 from script.core import release_ports, reserve_ports
 from script.batch_singbox import (
-    build_batch_config, normalize_key, parse_outbound,
+    build_batch_config, parse_outbound,
     ports_ready, start_singbox, stop_singbox,
 )
 
-LOGGER = get_project_logger("ip_info_check")
+LOGGER = get_logger("ip_info_check")
 
 PROBE_CONNECT_TIMEOUT = 4.0
 STARTUP_WAIT_SECONDS = 10.0
@@ -223,25 +219,12 @@ _HOSTING_ASN = frozenset({
     "51396",   # Pfcloud
 })
 
-_hosting_asn_cache: frozenset[str] | None = None
-
 
 def hosting_asns() -> frozenset[str]:
-    """Встроенный список хостинговых ASN + добавка из настроек."""
-    global _hosting_asn_cache
-    if _hosting_asn_cache is not None:
-        return _hosting_asn_cache
-    extra: set[str] = set()
-    try:
-        raw = str(get_settings().ip_info.extra_hosting_asns or "")
-        for chunk in re.split(r"[,;\s]+", raw):
-            digits = chunk.strip().lstrip("ASas")
-            if digits.isdigit():
-                extra.add(digits)
-    except Exception:  # noqa: BLE001 — без добавки список всё равно рабочий
-        pass
-    _hosting_asn_cache = frozenset(set(_HOSTING_ASN) | extra)
-    return _hosting_asn_cache
+    """Встроенный список хостинговых ASN с дополнениями из YAML."""
+    raw = str(get_settings().ip_info.extra_hosting_asns or "")
+    extra = (chunk.lstrip("ASas") for chunk in re.split(r"[,;\s]+", raw))
+    return _HOSTING_ASN.union(value for value in extra if value.isdigit())
 
 
 def _remote_enabled() -> bool:
@@ -252,7 +235,7 @@ def _remote_enabled() -> bool:
         return True
 
 
-def hosting_kind(info: dict) -> str:
+def hosting_kind(info: dict, *, store=None) -> str:
     """'dc' | 'res' | 'mobile' | '' — тип провайдера.
 
     Порядок сигналов:
@@ -272,7 +255,7 @@ def hosting_kind(info: dict) -> str:
         hosting=False,
         mobile=bool(info.get("mobile")),
         known=bool(info.get("hosting_known")),
-        allow_remote=_remote_enabled(),
+        allow_remote=_remote_enabled(), store=store,
     )
 
 
@@ -294,7 +277,7 @@ def slugify(value: str) -> str:
     return _SLUG_DROP.sub("-", text).strip("-")[:40]
 
 
-def build_tags(info: dict) -> list[str]:
+def build_tags(info: dict, *, store=None) -> list[str]:
     """Теги сервера по данным о провайдере.
 
     isp-<slug>    провайдер: isp-megafon, isp-ovh-sas
@@ -318,7 +301,7 @@ def build_tags(info: dict) -> list[str]:
     asn = str(info.get("asn") or "").strip()
     if asn.isdigit():
         tags.append(f"as-{asn}")
-    kind = hosting_kind(info)
+    kind = hosting_kind(info, store=store)
     if kind:
         tags.append(kind)
     if info.get("mobile"):
@@ -326,11 +309,7 @@ def build_tags(info: dict) -> list[str]:
     return tags
 
 
-# --- Кэш запуска -------------------------------------------------------------
-_ipinfo_cache: dict[str, dict | None] = {}
-
-
-def _probe_port(port: int) -> dict:
+def _probe_port(port: int, *, store=None) -> dict:
     """Опрашивает источники через локальный порт-прокси одного outbound'а."""
     result = {
         "ip": "", "isp": "", "org": "", "asn": "", "asn_name": "", "hosting_known": False, "city": "", "region": "",
@@ -361,7 +340,7 @@ def _probe_port(port: int) -> dict:
                 continue
             info["source"] = name
             info["latency_ms"] = round((time.monotonic() - start) * 1000.0, 1)
-            info["tags"] = build_tags(info)
+            info["tags"] = build_tags(info, store=store)
             info["error"] = None
             return info
         except Exception as exc:  # noqa: BLE001
@@ -370,7 +349,7 @@ def _probe_port(port: int) -> dict:
     return result
 
 
-def _run_batch(items, results, concurrency, depth=0):
+def _run_batch(items, results, concurrency, depth=0, *, store=None):
     if not items:
         return
 
@@ -395,8 +374,8 @@ def _run_batch(items, results, concurrency, depth=0):
     for e, port in zip(active, ports):
         e["port"] = port
 
-    config = build_batch_config(active, ROOT / str(get_settings().paths.countrytest_template))
-    config_path = PROJECT_ROOT / "source" / "tests" / f"ipinfo_batch_{items[0][1]}_{len(items)}.json"
+    config = build_batch_config(active, get_settings().paths.countrytest_template)
+    config_path = get_settings().paths.sing_box_output_dir / f"ipinfo_batch_{items[0][1]}_{len(items)}.json"
     proc = start_singbox(config, config_path)
 
     started_ok = False
@@ -416,8 +395,8 @@ def _run_batch(items, results, concurrency, depth=0):
                 "Батч из %d прокси не стартовал, делю пополам (%d + %d)",
                 len(items), mid, len(items) - mid,
             )
-            _run_batch(items[:mid], results, concurrency, depth + 1)
-            _run_batch(items[mid:], results, concurrency, depth + 1)
+            _run_batch(items[:mid], results, concurrency, depth + 1, store=store)
+            _run_batch(items[mid:], results, concurrency, depth + 1, store=store)
         else:
             for line, _ in items:
                 if line not in results:
@@ -435,7 +414,7 @@ def _run_batch(items, results, concurrency, depth=0):
         pairs = [(line, port_by_index[idx]) for line, idx in items if idx in port_by_index]
         workers = max(1, min(concurrency, len(pairs)))
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {pool.submit(_probe_port, port): line for line, port in pairs}
+            futures = {pool.submit(_probe_port, port, store=store): line for line, port in pairs}
             for fut in as_completed(futures):
                 results[futures[fut]] = fut.result()
 
@@ -444,7 +423,7 @@ def _run_batch(items, results, concurrency, depth=0):
         try:
             from script.asn_registry import observe
 
-            observe([results[line] for line, _ in pairs if results.get(line)])
+            observe([results[line] for line, _ in pairs if results.get(line)], store=store)
         except Exception:  # noqa: BLE001 — обучение не должно ронять батч
             LOGGER.debug("ASN: наблюдения батча не записаны", exc_info=True)
     finally:
@@ -456,7 +435,7 @@ def _run_batch(items, results, concurrency, depth=0):
             pass
 
 
-def batch_ip_info(proxy_lines, *, concurrency=None, batch_size=MAX_BATCH_INBOUNDS):
+def batch_ip_info(proxy_lines, *, concurrency=None, batch_size=MAX_BATCH_INBOUNDS, store=None):
     """Собирает ISP/город/признак датацентра для списка прокси.
 
     Возвращает {proxy_line: {ip, isp, org, asn, city, region, country_code,
@@ -466,19 +445,12 @@ def batch_ip_info(proxy_lines, *, concurrency=None, batch_size=MAX_BATCH_INBOUND
         concurrency = get_settings().ip_info.concurrency
     concurrency = max(1, int(concurrency))
 
+    if store is None:
+        from script.server_store import ServerStore
+
+        store = ServerStore(get_settings().paths.servers_db_file)
     results: dict[str, dict] = {}
-    pending: list[str] = []
-    for raw in proxy_lines:
-        line = str(raw).strip()
-        if not line:
-            continue
-        key = normalize_key(line)
-        if key in _ipinfo_cache:
-            cached = _ipinfo_cache[key]
-            if cached is not None:
-                results[line] = dict(cached)
-            continue
-        pending.append(line)
+    pending = list(dict.fromkeys(line for raw in proxy_lines if (line := str(raw).strip())))
 
     if not pending:
         return results
@@ -492,16 +464,11 @@ def batch_ip_info(proxy_lines, *, concurrency=None, batch_size=MAX_BATCH_INBOUND
             bi + 1, total_batches, len(chunk), concurrency,
         )
         batch_started = time.monotonic()
-        _run_batch(chunk, results, concurrency)
+        _run_batch(chunk, results, concurrency, store=store)
         LOGGER.info(
             "IP-info batch %d/%d завершён за %.2fs",
             bi + 1, total_batches, time.monotonic() - batch_started,
         )
-
-    for line in pending:
-        res = results.get(line)
-        if res and res.get("tags"):
-            _ipinfo_cache[normalize_key(line)] = dict(res)
 
     return results
 

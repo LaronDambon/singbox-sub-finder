@@ -20,7 +20,7 @@ import logging
 import sys
 
 from config.settings import get_settings, init_settings
-from pipeline.logging_setup import get_logger, setup_logging
+from pipeline.logging_setup import capture_stdout_stderr_to_logger, setup_logging
 
 
 def _dump(value) -> None:
@@ -45,13 +45,19 @@ def _cmd_run(args) -> int:
     from pipeline.engine import Pipeline
 
     async def main():
-        async with Pipeline(checkers=args.checkers, db_path=args.db) as pipeline:
-            report = await pipeline.run(
-                discovery=not args.no_discovery, export=not args.no_export,
-            )
-            if args.json:
-                _dump(report)
-            return 0 if report.get("ok") else 1
+        overrides = {"batch_size": args.batch_size, "check_workers": args.workers}
+        async with Pipeline(checkers=args.checkers, db_path=args.db, settings=overrides) as pipeline:
+            while True:
+                report = await pipeline.run(
+                    discovery=False if args.no_discovery else None, export=not args.no_export,
+                )
+                if args.json:
+                    _dump(report)
+                if args.json or args.interval <= 0:
+                    return 0 if report.get("ok") else 1
+                if not report.get("ok"):
+                    pipeline.logger.error("Цикл завершился с ошибкой: %s", report.get("error"))
+                await asyncio.sleep(args.interval)
 
     return asyncio.run(main())
 
@@ -61,8 +67,7 @@ def _cmd_check(args) -> int:
 
     async def main():
         async with Pipeline(checkers=args.checkers, db_path=args.db) as pipeline:
-            await pipeline.fill_queue()
-            report = await pipeline.check()
+            report = await pipeline.check(refill=True)
             _dump(report)
             return 0
 
@@ -88,7 +93,7 @@ def _cmd_export(args) -> int:
         async with Pipeline(checkers=args.checkers, db_path=args.db) as pipeline:
             report = await pipeline.export()
             _dump(report)
-            return 0
+            return 0 if report["ok"] else 1
 
     return asyncio.run(main())
 
@@ -167,11 +172,8 @@ def _cmd_logs(args) -> int:
 
 
 def _deploy_hint(settings) -> None:
-    """Что осталось заполнить, если деплой включён.
-
-    deploy — список блоков; пустой список означает «деплой выключен».
-    """
-    blocks = _read(settings, "deploy.blocks", None) or []
+    """Показать пример локального экспорта и проверить назначение публикации."""
+    blocks = settings.deploy.blocks
     if not isinstance(blocks, list) or not blocks:
         print()
         print("  деплой выключен (deploy.blocks пуст) — публиковать некуда.")
@@ -184,15 +186,12 @@ def _deploy_hint(settings) -> None:
     for b in blocks:
         if not isinstance(b, dict):
             continue
-        t = str(b.get("type") or "").lower()
+        t = str(b.get("type") or "").strip().lower()
         name = str(b.get("name") or t)
         if t == "github":
             if not str(b.get("repo") or "").strip():
                 problems.append(f"{name}: не задан repo")
-        elif t == "local":
-            if not str(b.get("path") or "").strip():
-                problems.append(f"{name}: не задан path")
-        else:
+        elif t not in {"local", "whitelist"}:
             problems.append(f"{name}: неизвестный тип {t}")
     if problems:
         print()
@@ -200,35 +199,11 @@ def _deploy_hint(settings) -> None:
         for p in problems:
             print(f"    {p}")
     print()
-    print("  Подробный отчёт о готовности: python -m preflight")
-
-
-def _has_value(value) -> bool:
-    """Есть ли у настройки непустое значение."""
-    if value is None:
-        return False
-    if isinstance(value, (dict, list, tuple, set)):
-        return len(value) > 0
-    return str(value).strip() != ""
-
-
-def _read(settings, path: str, default=None):
-    """Значение настройки: подходит и Settings (setting), и Config (value)."""
-    for name in ("setting", "value"):
-        getter = getattr(settings, name, None)
-        if callable(getter):
-            return getter(path, default)
-    return default
+    print("  Подробный отчёт о готовности: python start.py preflight")
 
 
 def _cmd_config(args) -> int:
-    """Работа с конфигурацией: создать, показать, выгрузить.
-
-    Конфиг — обычный config.yaml в корне репозитория; секреты остаются в
-    .env и сюда не попадают. Команда нужна, чтобы файл было чем создать:
-    без него настройки берутся из значений по умолчанию, и это работает,
-    но человек ждёт, что конфиг есть.
-    """
+    """Создать или показать конфигурацию в пользовательском каталоге."""
     from config.config import CONFIG_FILE, ENV_FILE, ConfigError, render_config, write_config
 
     action = getattr(args, "action", "show")
@@ -241,12 +216,10 @@ def _cmd_config(args) -> int:
             return 1
         print(f"создан {path}")
         print(f"  строк: {len(path.read_text(encoding='utf-8').splitlines())}")
-        print("  значения по умолчанию уже рабочие; раскомментируйте нужное.")
+        print("  Добавьте источники в список подписок и проверьте настройки.")
         if ENV_FILE.exists():
             print(f"  секреты остаются в {ENV_FILE.name} — он не коммитится.")
-        # Деплой зависит от машины: репозиторий и путь к IP у всех разные, и
-        # умолчания для них осмысленного нет. Говорим об этом сразу — иначе
-        # узнаётся это по пустому каталогу после прогона.
+
         _deploy_hint(get_settings())
         return 0
 
@@ -279,6 +252,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     def add(name: str, handler, help_text: str, *, with_json: bool = True, extra=None):
         p = sub.add_parser(name, help=help_text)
+        p.add_argument("--db", default=argparse.SUPPRESS, help="путь к servers.db")
         p.add_argument("--checkers", default=None, help="список чекеров через запятую")
         p.set_defaults(func=handler)
         if extra:
@@ -292,7 +266,11 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--no-discovery", action="store_true",
                            help="не искать новые серверы из подписок"),
             p.add_argument("--no-export", action="store_true",
-                           help="не обновлять whitelist/blacklist/merge"),
+                           help="пропустить экспорт и публикацию"),
+            p.add_argument("--batch-size", type=int, help="серверов в одном батче"),
+            p.add_argument("--workers", type=int, help="сколько батчей проверять одновременно"),
+            p.add_argument("--interval", type=float, default=0.0,
+                           help="пауза между циклами в секундах (0 или --json — один цикл)"),
         ))
     add("serve", _cmd_serve, "режим служб: всё крутится постоянно", with_json=False,
         extra=lambda p: p.add_argument(
@@ -331,12 +309,37 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    # Точка входа: настройки собираем явно и до всего остального — дальше
-    # их читают и разбор аргументов, и логирование, и команды.
-    init_settings()
-    setup_logging()
+    from config.config import ConfigError
+    from config.layout import ensure_user_files
+    from pipeline.checkers.base import CheckerError
+
     args = build_parser().parse_args(argv)
-    return int(args.func(args) or 0)
+    try:
+        if args.cmd != "config" or args.action == "init":
+            ensure_user_files()
+        overrides = {}
+        if args.cmd == "run":
+            if args.no_discovery:
+                overrides["pipeline.discovery"] = False
+            if args.no_export:
+                overrides["pipeline.export_lists"] = False
+            if args.batch_size is not None:
+                overrides["singbox.checkers.url_probe.batch_size"] = args.batch_size
+            if args.workers is not None:
+                overrides["singbox.check_workers"] = args.workers
+        init_settings(**overrides)
+        if args.cmd != "config":
+            setup_logging()
+        if (args.cmd in {"run", "serve"} and not getattr(args, "json", False)
+                and get_settings().log.capture_stdout):
+            with capture_stdout_stderr_to_logger():
+                return int(args.func(args) or 0)
+        return int(args.func(args) or 0)
+    except (ConfigError, CheckerError, RuntimeError, OSError) as exc:
+        print(f"Ошибка: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
 
 
 if __name__ == "__main__":

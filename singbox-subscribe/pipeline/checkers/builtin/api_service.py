@@ -1,55 +1,4 @@
-"""Чекер сервиса по API: работает ли сервис с этого адреса (дешёвый браузерный тест).
-
-Место в конвейере
------------------
-Идёт ПОСЛЕ reachability — ровно там же, где browser_service, и делает ту же
-работу, только другим транспортом. Reachability ставит грубую метку: «сервер
-дотянулся до страницы по TTFB». Что на этой странице — HTTP-запрос не видно:
-заглушку по стране Google рисует клиентски после входа. Поэтому метку берёт
-этот чекер и говорит честно: сервис работает (ok) или отказал (ban).
-
-Зачем он нужен, если есть браузер. У сервисов, кроме страницы, есть ЧЕСТНЫЙ
-машинный ответ, и он читается обычным запросом:
-
-    Gemini     400 {"error":{"code":400,"message":"User location is not
-               supported for the API use.","status":"FAILED_PRECONDITION"}}
-    OpenRouter 403 {"success": false, "error": "Access denied by security policy."}
-
-Это тот же самый отказ по региону, сказанный прямо. Разница только в цене:
-браузер — 3-20 секунд на сервер и заходы по одному (иначе Google показывает
-стену «unusual traffic»), API — 0.2-2 секунды на сервер и пачками, без сессии
-и без браузера. На прогоне в сотни серверов это разница в часы.
-
-ОДНА логика с браузером
------------------------
-Это не «вторая проверка», а тот же тест другим транспортом, поэтому и живёт
-он в том же месте — рядом с browser_service:
-
-  * список сервисов один: цели с правилами из config/reachability_targets.json
-    (browser/services.py -> api_verdicts). Добавили цель — она есть у обоих;
-  * словарь вердиктов один: ok / blocked / ban / unstable / unknown, и разбор
-    ответа по правилам — тот же принцип, что в browser/batch.py;
-  * база одна: таблица service_bans в servers.db, кэш DbVerdictCache. Второй
-    таблицы для «API-вердиктов» не заводится — иначе два теста разошлись бы
-    ровно там, где должны сходиться;
-  * бренч один: вердикт становится меткой сервиса ровно как у браузера.
-
-Про РАЗНЫЕ ТОЧКИ. Дублированием это не является: у Google разные точки и
-разная политика доступности. Веб-приложение чата и API отвечают независимо,
-и сервер, пускающий в одно, может не пускать в другое. Поэтому обе проверки
-имеют смысл одновременно, и метки у них РАЗНЫЕ — "gemini-chat" у браузера и
-"gemini-api" у API: по метке видно, каким транспортом доступ подтверждён.
-
-Выбор между ними — про ЦЕНУ, а не про правильность: браузер тратит 3-20 с на
-сервер и заходит по одному, API — 0.2-2 с и пачками. Если нужен только факт
-«сервис отвечает», хватит API; если нужна именно доступность чата под
-аккаунтом, без браузера не обойтись.
-
-Почему не решает живость
-------------------------
-decides_availability = False: проверка сервиса не влияет на stable и available.
-Не удалась — сервер не становится мёртвым, он просто не получает метку сервиса.
-"""
+"""API-проверка сервисов с раздельным кэшем по меткам в server_tags."""
 
 from __future__ import annotations
 
@@ -59,13 +8,6 @@ from pipeline.checkers.builtin._runner import run_exclusive
 from pipeline.logging_setup import get_logger
 
 LOGGER = get_logger("checkers.api_service")
-
-
-def _key_of(line: str) -> str:
-    """Канонический ключ прокси (как в базе)."""
-    from script.downloader import normalize_proxy_key
-
-    return normalize_proxy_key(line)
 
 
 class ApiServiceChecker(Checker):
@@ -103,18 +45,18 @@ class ApiServiceChecker(Checker):
         #: браузером (общие цели в reachability_targets.json) — поэтому здесь
         #: он не хардкодится, а загружается в setup().
         self.services: dict = {}
-        #: Кэш вердиктов и баны — по каждому сервису свой.
         self._cache: dict = {}
-        self._banned_keys: dict = {}
         self._concurrency = 8
         self._min_stable = 0
         self.enabled = True
 
     async def setup(self, ctx) -> None:
-        """Готовит список API-целей, кэш вердиктов и загруженные баны."""
+        """Строит кэши целей на базе текущего запуска."""
         from browser import services
         from browser.db_cache import DbVerdictCache
-        from script.server_store import ServerStore
+
+        self._cache.clear()
+        self.enabled = True
 
         self.services = services.api_verdicts()
         if not self.services:
@@ -132,22 +74,10 @@ class ApiServiceChecker(Checker):
         self._min_stable = int(getattr(svc, "min_stable", 0) or 0)
         self._concurrency = int(getattr(svc, "concurrency", 8) or 8)
 
-        store = ServerStore(get_settings().paths.servers_db_file)
-        for name in sorted(self.services):
-            # Свой транспорт — свой кэш: вердикты браузера и API больше не
-            # смешиваются, иначе один транспорт выдаёт себя за другой.
-            tag = self.tag_of(name)
-            self._cache[name] = DbVerdictCache(tag, store=store)
-            try:
-                self._banned_keys[name] = store.banned_proxy_keys(tag)
-            except Exception as exc:  # noqa: BLE001 — без банов просто шире отбор
-                LOGGER.warning("API service: баны %s не загружены: %s", name, exc)
-                self._banned_keys[name] = set()
-
-        # Разбивка ПО СЕРВИСАМ, а не одно число: общий счётчик складывает
-        # gemini и openrouter, и по нему нельзя понять, почистился ли кэш
-        # конкретного сервиса — 879 записей выглядели как «ничего не удалили»,
-        # хотя 874 из них были openrouter.
+        self._cache = {
+            name: DbVerdictCache(self.tag_of(name), store=ctx.db.store)
+            for name in self.services
+        }
         per_service = {name: c.stats()["entries"] for name, c in self._cache.items()}
         total = sum(per_service.values())
         LOGGER.info(
@@ -159,17 +89,7 @@ class ApiServiceChecker(Checker):
         )
 
     def wants(self, ctx: CheckContext, line: str) -> bool:
-        """Кандидат — живой сервер, ещё не забаненный ВСЕМИ проверяемыми сервисами.
-
-        Отбора по метке, как у браузера (accept_tags), здесь нет намеренно.
-        Метка reachability нужна браузеру, чтобы не открывать сессию зря, а
-        API-запрос стоит копейки — дешевле спросить весь живой пул, чем
-        пропустить сервис, который на самом деле работает.
-
-        Что действительно экономит: сервер, уже отказавший сервису, повторно не
-        спрашивается, пока бан не истечёт по TTL (заглушка по стране — 6 часов,
-        репутационная стена — 30 дней).
-        """
+        """Проверяет порог stable. Сроки действия вердиктов сверяются для каждого батча."""
         if not self.enabled or not self.services:
             return False
 
@@ -179,26 +99,17 @@ class ApiServiceChecker(Checker):
             if value is not None and int(value) < self._min_stable:
                 return False
 
-        key = _key_of(line)
-        if key and all(key in (self._banned_keys.get(s) or set())
-                       for s in self.services):
-            return False
         return True
 
     def _pending(self, lines: list[str]) -> dict:
-        """Кого из строк надо спросить по каждому сервису.
-
-        Два повода не спрашивать: сервис уже отказал этому прокси (бан) и по
-        паре есть СВЕЖИЙ вердикт в кэше. Второе — главная экономия прогона:
-        сроки жизни вердиктов те же, что у браузера (ok — час, blocked — шесть
-        часов), и повторный прогон почти ничего не стоит.
-        """
+        """Строки без свежего вердикта по каждой метке."""
         out: dict = {}
         for name in sorted(self.services):
             cache = self._cache.get(name)
             if cache is None:
                 continue
-            todo = [line for line in lines if cache.get(line) is None]
+            fresh = cache.get_many(lines)
+            todo = [line for line in lines if line not in fresh]
             if todo:
                 out[name] = todo
         return out
@@ -211,7 +122,7 @@ class ApiServiceChecker(Checker):
         if not lines:
             return CheckResult(summary="нет живых серверов для API-проверки сервисов")
 
-        todo = self._pending(lines)
+        todo = await ctx.run_sync(self._pending, lines)
         if not todo:
             return CheckResult(summary="все вердикты свежие, проверять нечего")
 
@@ -237,7 +148,7 @@ class ApiServiceChecker(Checker):
         # месте, а не по дороге, где порядок сервисов решал бы, кто победил.
         verdicts: dict = {}
         counts = {"ok": 0, "ban": 0, "unstable": 0, "unknown": 0, "errors": 0}
-        pending: list = []
+        pending: dict[str, list] = {}
         for name in sorted(todo):
             target = self.services[name]
             for line in todo[name]:
@@ -260,11 +171,7 @@ class ApiServiceChecker(Checker):
                 # вердикт сервиса — а это разные вещи: сбой пробы не значит,
                 # что сервис закрыт.
                 if entry.get("answered"):
-                    pending.append((self._cache.get(name), line, {
-                        "verdict": verdict,
-                        "reason": entry.get("reason") or "",
-                        "checked_by": "api",
-                    }))
+                    pending.setdefault(name, []).append((line, {"verdict": verdict}))
 
         outcomes = {}
         for line, by_service in verdicts.items():
@@ -290,33 +197,20 @@ class ApiServiceChecker(Checker):
                     reasons.append("%s: %s" % (name, entry["reason"]))
             if not tags and not denied:
                 continue
-            # Метки только ДОПИСЫВАЮТСЯ. Раньше здесь стояло снятие по списку
-            # категорий, и это была дорогая ошибка: список снимал метку
-            # КАТЕГОРИИ, а не одну метку сервиса, поэтому отказ gemini уносил
-            # и честно заработанный [openrouter].
-            #
-            # Отказ сервиса теперь ничего не снимает по одной простой причине:
-            # профиль целиком переписывает ПЕРВЫЙ писатель прохода
-            # (reachability). Его ответ и есть полная картина на этот проход,
-            # а чужие теги до этого просто не успели появиться.
+            # Добавляем метки, сохраняя результаты других чекеров.
             outcomes[line] = CheckOutcome(
                 ok=None,
                 capabilities=",".join(tags),
                 detail="; ".join(reasons) or None,
             )
 
-        # Вердикты в базу: следующий прогон возьмёт их из кэша.
         saved = 0
-        for cache, line, payload in pending:
-            if cache is None:
-                LOGGER.warning("API service: нет кэша для вердикта %r", payload)
-                continue
+        for name, entries in pending.items():
             try:
-                cache.put(line, payload)
-                saved += 1
-            except Exception as exc:  # noqa: BLE001 — кэш не важнее прогона
-                LOGGER.warning("API service: вердикт не сохранён: %s", exc)
-        LOGGER.info("API service: вердиктов собрано %d, сохранено %d", len(pending), saved)
+                saved += await ctx.run_sync(self._cache[name].put_many, entries)
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.warning("API service: вердикты %s не сохранены: %s", name, exc)
+        LOGGER.info("API service: сохранено вердиктов %d", saved)
 
         summary = "ok %d, ban %d, нестабильных %d, без вердикта %d, сбоев %d" % (
             counts["ok"], counts["ban"], counts["unstable"],

@@ -10,10 +10,9 @@
 from __future__ import annotations
 
 import argparse
-import sys
 
-from browser import cache as bcache
-from browser import paths, refine
+from browser import refine
+from browser.db_cache import DbVerdictCache, browser_tag
 
 
 def main(argv=None) -> int:
@@ -30,41 +29,17 @@ def main(argv=None) -> int:
                         help="пауза между серверами, сек")
     parser.add_argument("--clear-cache", action="store_true",
                         help="забыть прошлые вердикты (куки входа не трогаются)")
-    parser.add_argument("--ttl-hours", type=float, default=6.0,
-                        help="срок жизни кэша")
+    parser.add_argument("--ttl-hours", type=float, default=None,
+                        help="срок жизни вердикта в часах (по умолчанию из конфигурации)")
     args = parser.parse_args(argv)
 
     from config.settings import get_settings
     from script.server_store import ServerStore
-    from browser.db_cache import DbVerdictCache
 
     store = ServerStore(get_settings().paths.servers_db_file)
-    cache = DbVerdictCache(args.service, store=store)
-
+    cache = DbVerdictCache(browser_tag(args.service), store=store, ttl_hours=args.ttl_hours)
     if args.clear_cache:
-        # Чистим ВСЕ вердикты по сервису — и браузерные, и API-шные, и ok, и
-        # ban. Раньше удалялись только строки checked_by='browser', поэтому
-        # «ok» от API оставался и продолжал влиять на отбор.
-        # Куки входа лежат в профиле и не трогаются: это разные вещи.
-        from config.settings import get_settings as _gs
-
-        tag = str(_gs().setting("singbox.checkers.browser_service.tag", "") or "")
-        tag = tag or args.service
-        with store._connect() as conn:  # noqa: SLF001 — свой же класс
-            before = {
-                ("ok" if r["passed"] else "failed"): r["n"]
-                for r in conn.execute(
-                    "SELECT passed, COUNT(*) AS n FROM server_tags "
-                    "WHERE tag = ? GROUP BY passed", (tag,),
-                )
-            }
-            cur = conn.execute("DELETE FROM server_tags WHERE tag = ?", (tag,))
-            print("Метка: %s. Было: %s" % (tag, before or "пусто"))
-            print("Удалено вердиктов: %d" % (cur.rowcount or 0))
-        cache = DbVerdictCache(args.service, store=store)
-
-    print("Проверка из-под сессии. Логин не трогаем, чистим только вердикты.")
-    print()
+        print("Метка: %s. Удалено вердиктов: %d" % (cache.tag, cache.clear()))
 
     results = refine.refine_by_tag(
         args.service, store=store, tag=args.tag, limit=args.limit,

@@ -1,45 +1,15 @@
-"""Движок pipeline: собирает этапы и гоняет их по расписанию.
+"""Разовый прогон и отдельные этапы pipeline.
 
-Схема одного прогона:
-
-    ┌──────────────┐   upsert + enqueue   ┌───────────────┐
-    │  discovery   │ ───────────────────► │ check_queue   │
-    │ (поиск по    │   refill_from_pool   │   (в базе!)   │
-    │  подпискам)  │ ───────────────────► │               │
-    └──────────────┘                      └───────┬───────┘
-                                                │ claim_batch
-                                         ┌──────▼───────┐
-                                         │  check × N   │ воркеры, каждый
-                                         │ (батчи)      │ со своим sing-box
-                                         └──────┬───────┘
-                                                │ record_results
-                                         ┌──────▼───────┐
-                                         │    export    │
-                                         └──────────────┘
-
-Поиск и проверка идут ОДНОВРЕМЕННО: как только база пополнилась новыми
-серверами, воркеры уже берут их в работу.
-
-Экспорт и деплой НЕ останавливают проверку. Пока очередь проверки не
-опустела, публикация идёт параллельно по таймеру (publisher_interval) и
-берёт то, что уже найдено. Проверка 200 тысяч серверов не должна
-обрываться на середине из-за того, что пришло время выложить конфиг.
-
-Использование:
-
-    from pipeline import Pipeline
+Поиск и пополнение очереди выполняются параллельно с проверкой.
+Периодическая публикация берёт текущий снимок, финальная ждёт окончания проверки.
 
     async with Pipeline() as pipeline:
         report = await pipeline.run()
-
-Всё, что делает pipeline, доступно и по отдельности:
-```pipeline.discover()`, ``pipeline.check()`, ``pipeline.export()``.
 """
 
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import time
 from pathlib import Path
 from typing import Any, Sequence
@@ -77,11 +47,8 @@ class Pipeline:
         self.settings: Settings = default_settings().merged(settings)
 
         if checkers is not None:
-            selection = checkers if isinstance(checkers, str) else ",".join(checkers)
-            self.settings["checkers"] = selection
-        else:
-            selection = self.settings.get("checkers") or get_settings().pipeline.checkers
-
+            self.settings["checkers"] = checkers
+        selection = self.settings.get("checkers")
         self.checkers = build_checkers(
             selection, custom_dir=custom_dir or get_settings().paths.custom_checkers_dir,
         )
@@ -90,14 +57,7 @@ class Pipeline:
             settings=self.settings, db=self.db, checkers=self.checkers, logger=self.logger,
         )
         self.discovery = DiscoveryStage(self.ctx)
-        # Браузерная проверка идёт СВОИМ циклом (см. pipeline/browser_worker.py):
-        # внутри батча она держала _enrich по 20-60 с на сервер и тормозила
-        # весь конвейер. Из списка чекеров батча её убираем.
-        self.browser_checker = next(
-            (c for c in self.checkers if getattr(c, "name", "") == "browser_service"), None,
-        )
-        batch_checkers = [c for c in self.checkers if c is not self.browser_checker]
-        self.check_stage = CheckStage(self.ctx, batch_checkers)
+        self.check_stage = CheckStage(self.ctx, self.checkers)
         self.export_stage = ExportStage(self.ctx)
         self.report: dict[str, Any] = {}
 
@@ -109,12 +69,17 @@ class Pipeline:
         await self.close()
 
     async def close(self) -> None:
-        for checker in self.checkers:
-            try:
-                await checker.teardown()
-            except Exception as exc:  # noqa: BLE001
-                LOGGER.warning("Завершение чекера %s не удалось: %s", checker.name, exc)
         await self.db.close()
+
+    async def prepare_queue(self) -> None:
+        """Восстановить очередь после прерывания и удалить устаревшие задания."""
+        if self.ctx.setting("queue_persist", True):
+            requeued = await self.db.requeue_stale(statuses=(QUEUE_IN_PROGRESS, QUEUE_FAILED))
+            if requeued:
+                LOGGER.info("В очередь возвращено незавершённых записей: %d", requeued)
+        purged = await self.db.purge_queue()
+        if purged:
+            LOGGER.info("Из очереди убрано мёртвых и исключённых: %d", purged)
 
     # ---------------------------------------------------------------- прогон
     async def run(
@@ -132,106 +97,18 @@ class Pipeline:
 
         self.report = {"started_at": started, "ok": True, "error": None}
         try:
-            if self.settings.get("queue_persist", get_settings().pipeline.queue_persist):
-                requeued = await self.db.requeue_stale(
-                    statuses=(QUEUE_IN_PROGRESS, QUEUE_FAILED),
-                )
-                if requeued:
-                    LOGGER.info("В очередь возвращено незавершённых записей: %d", requeued)
-
-            # Очередь живёт в базе и переживает прогоны. За это время серверы
-            # успевают умереть или попасть в бан, а строки остаются pending —
-            # их снова забирают в батч. Чистим на старте целиком.
-            purged = await self.db.purge_queue()
-            if purged:
-                LOGGER.info("Из очереди убрано мёртвых и исключённых: %d", purged)
-
-            for checker in self.checkers:
-                try:
-                    await checker.setup(self.ctx)
-                except Exception as exc:  # noqa: BLE001
-                    LOGGER.error("Подготовка чекера %s не удалась: %s", checker.name, exc)
-
-            # --- поиск и пополнение очереди, параллельно с проверкой ---------
-            do_discovery = (
-                self.settings.get("discovery", True) if discovery is None else discovery
+            await self.prepare_queue()
+            do_discovery = self.ctx.setting("discovery", True) if discovery is None else discovery
+            self.report["check"] = await self._cycle(
+                discovery=do_discovery, refill=True, check=check, publish=export,
             )
-            producers: list[asyncio.Task] = []
-            if do_discovery:
-                producers.append(asyncio.create_task(
-                    self._run_discovery(), name="pipeline.discovery",
-                ))
-            else:
-                LOGGER.info("Этап поиска выключен")
-            producers.append(asyncio.create_task(
-                self._refill_pool(), name="pipeline.refill",
-            ))
 
-            check_task: asyncio.Task | None = None
-            if check:
-                check_task = asyncio.create_task(
-                    self.check_stage.run(), name="pipeline.check",
-                )
-
-            results = await asyncio.gather(*producers, return_exceptions=True)
-            self.report["discovery"] = {}
-            for result in results:
-                if isinstance(result, BaseException):
-                    LOGGER.error("Производитель очереди упал: %s", result)
-                    self.report["ok"] = False
-                    continue
-                payload = result or {}
-                self.report["discovery"].update(payload)
-                # Упавший этап поиска/наполнения делает прогон неуспешным:
-                # иначе в отчёте «успешно», а база осталась нерасширенной.
-                if payload.get("ok") is False:
-                    self.report["ok"] = False
-                    if not self.report.get("error"):
-                        self.report["error"] = payload.get("error")
-
-            # --- проверка + параллельная публикация --------------------------
-            #
-            # Публикация (и деплой внутри неё) идёт ОТДЕЛЬНОЙ задачей и не
-            # останавливает проверку. Раньше здесь стоял _drain() с часовым
-            # лимитом: на очереди в 200 тысяч серверов он истекал, проверка
-            # глушилась, и деплой уезжал с тем, что успели проверить.
-            # Теперь деплой берёт снимок базы и проверка продолжается.
-            publish_task: asyncio.Task | None = None
             if export:
-                publish_task = asyncio.create_task(
-                    self._publish_loop(), name="pipeline.publish",
-                )
-
-            # Браузерная проверка больше НЕ живёт внутри прогона: прогон
-            # заканчивается за 15-20 минут, а браузер успевает проверить
-            # единицы. Она запускается отдельным долгоживущим процессом из
-            # start.py (python -m pipeline.browser_worker --loop).
-
-            try:
-                if check_task is not None:
-                    drained = await self._drain()
-                    if not drained:
-                        LOGGER.warning(
-                            "Проверка остановлена по лимиту drain_timeout; "
-                            "непроверенные серверы останутся в очереди"
-                        )
-                    self.check_stage.request_stop()
-                    self.report["check"] = await check_task
-                else:
-                    self.check_stage.request_stop()
-                    self.report["check"] = {"skipped": True}
-            finally:
-                if publish_task is not None:
-                    publish_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await publish_task
-
-
-            # --- финальный экспорт -------------------------------------------
-            # Последний проход уже ПОСЛЕ проверки: в нём попадают результаты,
-            # которых не было ни в одной публикации по таймеру.
-            if export:
-                self.report["export"] = await self.export_stage.run(self.db)
+                exported = await self.export()
+                self.report["export"] = exported
+                if not exported["ok"]:
+                    self.report["ok"] = False
+                    self.report["error"] = self.report["error"] or exported["error"]
             else:
                 self.report["export"] = {"skipped": True}
 
@@ -252,14 +129,17 @@ class Pipeline:
     async def discover(self) -> dict:
         return await self.discovery.run(self.db)
 
-    async def check(self) -> dict:
-        return await self.check_stage.run()
+    async def check(self, *, refill: bool = False) -> dict:
+        """Обработать очередь один раз, при необходимости пополнив её из базы."""
+        self.report = {"ok": True, "error": None}
+        await self.prepare_queue()
+        return await self._cycle(discovery=False, refill=refill, check=True, publish=False)
 
     async def export(self) -> dict:
         return await self.export_stage.run(self.db)
 
     async def status(self) -> dict:
-        """Состояние базы и очереди (для CLI и HTTP API)."""
+        """Состояние базы и очереди."""
         queue = await self.db.queue_stats()
         stats = await self.db.stats()
         return {
@@ -278,26 +158,70 @@ class Pipeline:
     def checker_names(self) -> list[str]:
         return [c.name for c in self.checkers]
 
-    async def _run_discovery(self) -> dict:
-        try:
-            return await self.discovery.run(self.db)
-        except Exception as exc:  # noqa: BLE001
-            LOGGER.exception("Этап поиска упал")
-            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    async def _cycle(self, *, discovery: bool, refill: bool, check: bool, publish: bool) -> dict:
+        """Остановить проверку после последнего производителя и опустошения очереди."""
+        if not check or not self.checkers:
+            await self._produce(discovery, refill)
+            return {"skipped": True}
 
-    async def _refill_pool(self) -> dict:
-        """Добирает в очередь живые серверы, уже лежащие в базе.
-
-        Именно это «собирает по фильтрам из базы список на проверку»: берутся
-        записи с excluded=0 и stable >= PURGE_STABLE_BELOW.
-        """
+        worker = asyncio.create_task(self.check_stage.run(), name="pipeline.check")
+        monitor = asyncio.create_task(
+            self._produce_and_drain(discovery, refill, publish), name="pipeline.drain",
+        )
         try:
-            added = await self.db.refill_from_pool()
-        except Exception as exc:  # noqa: BLE001
-            LOGGER.exception("Наполнение очереди из базы упало")
-            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-        LOGGER.info("В очередь добавлено серверов из пула базы: %d", added)
-        return {"ok": True, "from_pool": added}
+            # Упавший потребитель уже не опустошит очередь. Пробрасываем ошибку
+            # и при бесконечном drain_timeout, включая фазу наполнения.
+            done, _ = await asyncio.wait((worker, monitor), return_when=asyncio.FIRST_COMPLETED)
+            if worker in done:
+                await worker
+                raise RuntimeError("Этап проверки завершился до остановки очереди")
+            drained = await monitor
+            if not drained:
+                LOGGER.warning("Истёк drain_timeout, непроверенные серверы останутся в очереди")
+            self.check_stage.request_stop()
+            result = await worker
+            if not drained:
+                result["drain_timeout"] = True
+            return result
+        finally:
+            for task in (monitor, worker):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(monitor, worker, return_exceptions=True)
+
+    async def _produce_and_drain(self, discovery: bool, refill: bool, publish: bool) -> bool:
+        await self._produce(discovery, refill)
+        if not publish:
+            return await self._drain()
+        publisher = asyncio.create_task(self._publish_loop(), name="pipeline.publish")
+        try:
+            return await self._drain()
+        finally:
+            publisher.cancel()
+            await asyncio.gather(publisher, return_exceptions=True)
+
+    async def _produce(self, discovery: bool, refill: bool) -> None:
+        jobs = {}
+        if discovery:
+            jobs["discovery"] = self.discover()
+        if refill:
+            jobs["refill"] = self.fill_queue()
+        results = await asyncio.gather(*jobs.values(), return_exceptions=True)
+        summary = self.report["discovery"] = {}
+        for name, result in zip(jobs, results):
+            if isinstance(result, asyncio.CancelledError):
+                raise result
+            if isinstance(result, Exception):
+                LOGGER.error("Ошибка этапа %s: %s", name, result)
+                result = {"ok": False, "error": f"{type(result).__name__}: {result}"}
+            elif name == "refill":
+                result = {"from_pool": result}
+            summary.update(result)
+            if result.get("ok") is False:
+                self.report["ok"] = False
+                self.report["error"] = self.report.get("error") or result.get("error")
+        if not discovery and self.report.get("error"):
+            raise RuntimeError(self.report["error"])
 
     async def _publish_loop(self) -> None:
         """Публикует результаты по таймеру, НЕ останавливая проверку.
@@ -320,7 +244,7 @@ class Pipeline:
                 LOGGER.info(
                     "Публикация по таймеру: whitelist %d, исключено %d, деплой %s",
                     report.get("whitelist", 0), report.get("purged", 0),
-                    "выполнен" if report.get("deploy") else "нет",
+                    "ошибка" if not report["ok"] else "выполнен" if report["deploy"] else "нет",
                 )
             except asyncio.CancelledError:
                 raise
@@ -328,17 +252,7 @@ class Pipeline:
                 LOGGER.exception("Публикация по таймеру не удалась — проверка продолжается")
 
     async def _drain(self, *, timeout: float | None = None) -> bool:
-        """Ждёт, пока очередь опустеет (производители уже закончили).
-
-        Возвращает True, если очередь опустела, и False, если сработал
-        лимит ожидания.
-
-        По умолчанию лимита НЕТ: проверка двухсот тысяч серверов занимает
-        часы, и обрывать её по часам нельзя — именно из-за этого деплой
-        уезжал с половиной данных, а остальные серверы так и оставались
-        непроверенными. Лимит включается только явно через
-        pipeline.drain_timeout (секунды, 0 = без лимита).
-        """
+        """Дождаться пустой очереди. Значение drain_timeout=0 отключает лимит."""
         limit = timeout
         if limit is None:
             try:
@@ -408,11 +322,13 @@ def run_pipeline(
     report = run_pipeline(checkers="url_probe,country")
     ```
     """
-    return asyncio.run(
-        Pipeline(
+    async def main() -> dict:
+        async with Pipeline(
             db_path=db_path, settings=settings, checkers=checkers, custom_dir=custom_dir,
-        ).run(discovery=discovery, export=export)
-    )
+        ) as pipeline:
+            return await pipeline.run(discovery=discovery, export=export)
+
+    return asyncio.run(main())
 
 
 __all__ = ["Pipeline", "run_pipeline", "QUEUE_PENDING", "QUEUE_IN_PROGRESS", "QUEUE_FAILED"]

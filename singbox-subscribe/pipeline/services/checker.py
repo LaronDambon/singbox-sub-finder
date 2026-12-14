@@ -1,14 +1,4 @@
-"""Служба проверки: берёт батчи из очереди и гоняет sing-box без остановки.
-
-Работает постоянно. Пока в очереди есть серверы, берутся батчи и
-проверяются; когда очередь пуста, служба не завершается, а ждёт: новые
-серверы положит туда и поиск, и сборщик батчей, независимо от неё.
-
-Считает вердикты и НЕ пишет их в таблицу серверов: результаты уходят в
-очередь result_queue, откуда их забирает служба записи. Поэтому долгая
-запись в базу не подвешивает проверку, а свежие серверы появляются в базе
-сразу после подтверждения вердикта.
-"""
+"""Обработка очереди до сигнала остановки. Результаты диспетчера получает ResultsService."""
 
 from __future__ import annotations
 
@@ -27,8 +17,7 @@ class CheckerService(Service):
     def __init__(self, ctx, checkers=None) -> None:
         super().__init__(ctx)
         self._checkers = checkers if checkers is not None else ctx.checkers
-        # None -> без пауз между проходами: сам CheckStage выбирает батчи,
-        # пока очередь не опустеет, а базовый цикл ждёт только при простое.
+        # CheckStage сам ждёт новых заданий на пустой очереди.
         self.interval = None
         self._stage = None
 
@@ -46,8 +35,11 @@ class CheckerService(Service):
         else:
             LOGGER.warning("Служба проверки выключена или не выбрано ни одного чекера")
 
+    def request_stop(self) -> None:
+        if self._stage is not None:
+            self._stage.request_stop()
+
     def wants_work(self) -> bool:
-        """После разбора батчей ждём новых серверов, а не крутимся впустую."""
         return False
 
     async def run_once(self) -> str:

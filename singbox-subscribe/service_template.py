@@ -1,49 +1,22 @@
-# -*- coding: utf-8 -*-
-"""Развёртывание блоков alldeploy на метки сервисов.
+"""Разворачивание служебного блока alldeploy в группы сервисов.
 
-Шаблон (config/templates/*.json) остаётся обычным конфигом sing-box.
-Отличие одно: в outbounds лежит СЛУЖЕБНЫЙ КЛЮЧ "alldeploy" — не outbound,
-а контейнер блоков:
-
-    {
-      "tag": "alldeploy",
-      "type": "block",
-      "tags": ["all"],
-      "blocks": [ ...блоки... ]
-    }
-
-Поле "tags" решает, на какие метки блоки размножаются:
-  * ["all"]                     — на ВСЕ метки из reachability_targets.json
-                                  плюс браузерная метка из настроек;
-  * ["openrouter", "gemini-chat"] — только на перечисленные метки,
-                                  остальные из файла целей игнорируются.
-
-Внутри блоков работают три подстановки, и порядок важен — сначала
-длинные, иначе "alldeploy" съест начало "alldeploy-reserved":
-  * "alldeploy-reserved" -> "<метка>-reserved"
-  * "alldeploy-best"     -> "<метка>-best"
-  * "alldeploy"          -> "<метка>"
-
-Подстановка идёт ДО фильтрации, и фильтр ищет уже по подставленному
-имени. Поэтому группа сервиса собирается из строк с меткой "<метка>-best",
-а не из всего, что попало под подстроку "<метка>".
-
-Поле "url" внутри блока — особая статья: там "alldeploy" заменяется
-ссылкой цели из reachability_targets.json. Блок api не используется
-никогда: это служебный адрес проверки, а в конфиг идёт обычная страница.
-
-Служебный контейнер в собранный конфиг не попадает.
-Правило маршрута, ведущее в отсутствующий outbound, перенаправляется
-в proxy, а не удаляется.
+В tags указывают метки или ["all"]. Внутри каждой группы alldeploy
+заменяется меткой, в поле url — адресом цели. SQL может заменить весь
+список outbounds или отдельные его элементы. Исходные строки из SQL
+возвращаются генератору для сборки узлов с теми же тегами.
 """
 
 from __future__ import annotations
 
 import json
-import re
+import logging
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
+
+from script.select import select_lines
+
+LOGGER = logging.getLogger("singbox.service_template")
 
 __all__ = [
     "TargetError",
@@ -54,30 +27,7 @@ __all__ = [
 ]
 
 PLACEHOLDER = "alldeploy"
-PLACEHOLDER_RESERVED = "alldeploy-reserved"
-PLACEHOLDER_RESERVE = "alldeploy-reserve"
-PLACEHOLDER_BEST = "alldeploy-best"
-
-#: Имя служебного ключа в outbounds.
-KEY = "alldeploy"
-
-#: Значение поля tags, означающее "все метки файла целей".
 ALL = "all"
-
-#: Порядок подстановок: длинные плейсхолдеры первыми, иначе "alldeploy"
-#: съест начало "alldeploy-reserved".
-#:
-#: "alldeploy-best" и "alldeploy-reserve" оставлены ради шаблонов, которые
-#: их ещё используют, но тегов -best/-reserve в базе больше НЕТ: уровень
-#: сервера задаётся сортировкой по задержке до цели в SQL-запросе, а не
-#: меткой. Живая подстановка одна — "alldeploy-reserved" (имя группы
-#: резерва).
-_SUBSTITUTIONS = (
-    (PLACEHOLDER_RESERVED, "-reserved"),
-    (PLACEHOLDER_RESERVE, "-reserve"),
-    (PLACEHOLDER_BEST, "-best"),
-    (PLACEHOLDER, ""),
-)
 
 
 class TargetError(ValueError):
@@ -176,44 +126,20 @@ def _url_for(tag: str, targets: list[dict]) -> str | None:
     return None
 
 
-# --------------------------------------------------------------------------
-# Поиск служебного ключа
-# --------------------------------------------------------------------------
-
 def _is_key(ob: Any) -> bool:
-    """Служебный контейнер, а не настоящий outbound."""
     return (isinstance(ob, dict)
+            and ob.get("tag") == PLACEHOLDER
             and ob.get("type") == "block"
             and isinstance(ob.get("blocks"), list))
 
 
 def has_alldeploy(template: dict) -> bool:
-    """Есть ли в шаблоне служебный ключ alldeploy."""
-    for ob in template.get("outbounds") or []:
-        if isinstance(ob, dict) and ob.get("tag") == KEY and _is_key(ob):
-            return True
-    return False
-
-
-# --------------------------------------------------------------------------
-# Подстановка
-# --------------------------------------------------------------------------
-
-def _substitute(value: str, tag: str) -> str:
-    """Заменяет плейсхолдеры на метку сервиса.
-
-    Метка подставляется как есть, со своим регистром из
-    reachability_targets.json: "gemini-api" остаётся "gemini-api".
-    """
-    text = value
-    for needle, suffix in _SUBSTITUTIONS:
-        text = text.replace(needle, tag + suffix)
-    return text
+    return any(_is_key(ob) for ob in template.get("outbounds") or [])
 
 
 def _substitute_deep(value: Any, tag: str) -> Any:
     if isinstance(value, str):
-        return _substitute(value, tag)
+        return value.replace(PLACEHOLDER, tag)
     if isinstance(value, list):
         return [_substitute_deep(v, tag) for v in value]
     if isinstance(value, dict):
@@ -222,165 +148,60 @@ def _substitute_deep(value: Any, tag: str) -> Any:
 
 
 def _expand_block(block: dict, tag: str, url: str) -> dict:
-    """Разворачивает один блок контейнера в блок конкретного сервиса.
-
-    Подстановка идёт по всему блоку целиком, включая filter: имя меняется
-    ПЕРВЫМ, и фильтр ищет уже по подставленному имени. Именно поэтому в
-    группу попадают строки с меткой "<метка>-best", а не всё, что попалось
-    под подстроку "<метка>".
-
-    Поле url — исключение: плейсхолдер в нём означает ссылку цели, а не
-    метку сервиса.
-    """
+    """В поле url подставляется ссылка цели, в остальные поля — метка."""
     out = _substitute_deep(block, tag)
     raw_url = block.get("url")
     if isinstance(raw_url, str) and PLACEHOLDER in raw_url:
-        out["url"] = _substitute(raw_url, tag).replace(tag, url)
+        out["url"] = raw_url.replace(PLACEHOLDER, url)
     return out
 
 
 def _tag_of(value: Any) -> str:
-    """Тег узла из значения, вернувшегося из SQL.
-
-    Запрос возвращает ссылку (line). Тег строится ТЕМ ЖЕ способом, что и
-    при сборке конфига: "<флаг> <протокол> <хэш key>" (core.tag_for_node).
-    Иначе имена в группах не совпали бы с тегами узлов.
-    """
+    """Метка SQL-строки должна совпасть с тегом первого узла генератора."""
     s = str(value or "").strip()
     if not s:
         return ""
     if "://" in s:
         try:
             from script import core as _core
-            from script.downloader import normalize_proxy_key
+            from utils.identity import normalize_proxy_key
 
-            _core.init_parsers()
             nodes = _core.get_nodes(s)
             if nodes and isinstance(nodes[0], dict):
                 return _core.tag_for_node(nodes[0], normalize_proxy_key(s))
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception:  # Для старых строк оставляем фрагмент URI.
+            LOGGER.debug("Не удалось вычислить тег строки из SQL")
         _, sep, tail = s.partition("#")
         if sep and tail.strip():
             return tail.strip()
     return s
 
 
-def _run_sql(db_path: str | Path | None, spec: str) -> list[str]:
-    """Выполняет SQL-запрос на чтение и возвращает строки результата."""
-    if db_path is None:
-        raise RuntimeError(
-            "В шаблоне есть блок sql, но база не задана: некуда выполнять запрос"
-        )
-    from script.select import run_sql
-
-    return run_sql(db_path, spec)
-
-
-def _sql_block(block: dict, db_path: str | Path | None = None,
-               tag: str | None = None) -> list[str] | None:
-    """Выполняет SQL-блок из шаблона и возвращает список имён.
-
-    Блок filter заменяется на sql — одна строка с SQL-командой:
-
-        "sql": "SELECT tag FROM servers WHERE available = 1"
-
-    Плейсхолдер alldeploy внутри запроса заменяется меткой сервиса (tag),
-    ровно так же, как он заменяется в filter. Если sql нет — None.
-
-    Ничего не разбирается и не оптимизируется: запрос выполняется как
-    написан, строки результата идут в filter как ключевые слова.
-    """
-    if not isinstance(block, dict):
-        return None
-    spec = block.get("sql")
-    if spec is None:
-        return None
-    if db_path is None:
-        raise RuntimeError(
-            "В шаблоне есть блок sql, но база не задана: некуда выполнять запрос"
-        )
-    if isinstance(spec, str) and tag:
-        spec = _substitute(spec, tag)
-    from script.select import run_sql
-
-    return run_sql(db_path, spec)
-
-
-def _sql_lines(db_path: str | Path | None, sql: str) -> list[str]:
-    """Выполняет SQL и возвращает СЫРЫЕ строки (line) без преобразования."""
-    if db_path is None:
-        raise RuntimeError("В шаблоне есть sql, но база не задана")
-    from script.select import _connect
-
-    conn = _connect(db_path)
-    try:
-        rows = conn.execute(str(sql).strip()).fetchall()
-    finally:
-        conn.close()
-    out = []
-    for row in rows:
-        keys = row.keys()
-        value = row["line"] if "line" in keys else (row[0] if row else None)
-        if value:
-            out.append(str(value))
-    return out
-
-
-def _apply_sql_block(block: dict, db_path: str | Path | None = None,
-                     tag: str | None = None) -> dict:
-    """Подставляет результат SQL вместо sql-элемента в outbounds.
-
-    В шаблоне вместо списка серверов стоит объект с ключом sql:
-
-        "outbounds": [
-            {"sql": "SELECT line FROM servers WHERE ..."}
-        ]
-
-    Скрипт выполняет запрос и ставит на место этого объекта имена, которые
-    вернула база. Остальные элементы списка (например, ссылка на соседнюю
-    группу) остаются как есть. Плейсхолдер alldeploy в тексте запроса
-    заменяется меткой сервиса, поэтому один запрос работает для всех групп.
-    """
-    if not isinstance(block, dict):
-        return block, []
-
-    # sql на уровне блока: заменяет весь список outbounds.
-    spec = block.get("sql")
-    if isinstance(spec, str):
-        if tag:
-            spec = _substitute(spec, tag)
-        lines = _sql_lines(db_path, spec)
-        out = {k: v for k, v in block.items() if k not in ("sql", "filter")}
-        out["outbounds"] = [_tag_of(n) for n in lines]
-        return out, lines
-
-    items = block.get("outbounds")
-    if not isinstance(items, list):
+def _apply_sql_block(block: dict, db_path: str | Path | None, tag: str) -> tuple[dict, list[str]]:
+    """Заменяет запросы тегами, сохраняя порядок соседних ссылок на группы."""
+    if isinstance(block.get("sql"), str):
+        items = [block]
+    elif isinstance(block.get("outbounds"), list):
+        items = block["outbounds"]
+    else:
         return block, []
 
     replaced = False
     expanded: list[Any] = []
     collected: list[str] = []
     for item in items:
-        query = None
-        if isinstance(item, dict) and isinstance(item.get("sql"), str):
-            query = item["sql"]
-        if query is None:
+        if not isinstance(item, dict) or not isinstance(item.get("sql"), str):
             expanded.append(item)
             continue
-        if tag:
-            query = _substitute(query, tag)
-        lines = _sql_lines(db_path, query)
+        lines = select_lines(db_path, item["sql"].replace(PLACEHOLDER, tag))
         collected.extend(lines)
-        expanded.extend(_tag_of(n) for n in lines)
+        expanded.extend(_tag_of(line) for line in lines)
         replaced = True
 
     if not replaced:
         return block, []
-    out = {k: v for k, v in block.items() if k != "sql"}
+    out = {k: v for k, v in block.items() if k not in ("sql", "filter")}
     out["outbounds"] = expanded
-    out.pop("filter", None)
     return out, collected
 
 
@@ -467,7 +288,6 @@ def expand_alldeploy(template: dict, targets: list[dict],
         return config, {"expanded": [], "repointed": []}
 
     available = service_tags(targets, extra_tags)
-    known_urls = {t.get("tag"): t.get("url") for t in targets}
 
     new_outbounds: list[Any] = []
     expanded: list[str] = []
@@ -498,9 +318,7 @@ def expand_alldeploy(template: dict, targets: list[dict],
                 # остался бы плейсхолдером, и sing-box не поднялся бы.
                 missing.append(tag)
                 continue
-            # SQL-блок в шаблоне заменяет filter: запрос выполняется под
-            # каждую метку сервиса (alldeploy в тексте заменяется на неё),
-            # а возвращённые имена идут в filter как ключевые слова.
+
             for block in ob.get("blocks") or []:
                 if not isinstance(block, dict):
                     continue
@@ -513,17 +331,7 @@ def expand_alldeploy(template: dict, targets: list[dict],
     known = {str(o.get("tag")) for o in new_outbounds
              if isinstance(o, dict) and o.get("tag")}
 
-    # Правило ведёт в ГРУППУ, которой нет среди собранных, — направляем его
-    # в fallback. Так же поступаем с существующей, но ПУСТОЙ группой: она
-    # собралась, потому что метку сервиса не набрал ни один сервер, и
-    # оставлять правило в ней значит отдать трафик в никуда.
-    #
-    # Трогаем ТОЛЬКО группы: direct, block и сами узлы-прокси служебные.
-    # Правило ip_is_private -> direct обязано остаться в direct, иначе
-    # локальный трафик уходит в туннель.
-    #
-    # Группу при этом НЕ удаляем: клиент видит её в конфиге и понимает,
-    # какой сервис не набрал серверов.
+    # Перенаправляем только пустые группы. Служебные пути вроде direct сохраняются.
     groups = {str(o.get("tag")): o for o in new_outbounds
               if isinstance(o, dict) and o.get("type") in ("urltest", "selector")}
 

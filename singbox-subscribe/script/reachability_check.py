@@ -1,45 +1,8 @@
-"""Профилирование достижимости прокси до целевых сайтов (reachability check).
+"""Профиль доступности целей из настроек reachability.
 
-По аналогии с country_check: один процесс sing-box на батч прокси (N mixed-inbound
-на 127.0.0.1, каждый жёстко привязан к своему outbound), и параллельные HTTP-запросы
-через эти локальные порты. Но вместо geo-проб (определение страны) каждый порт
-опрашивается по СПИСКУ ЦЕЛЕВЫХ сайтов из config/reachability_targets.json.
-
-Цель: узнать, до каких целевых сайтов (openrouter, gemini, youtube, telegram, ...)
-прокси реально дозванивается и с какой латентностью. Профиль записывается в БД
-(колонка capabilities); тэги [name] в итоговую строку добавляются только при
-экспорте в whitelist для генерации итогового конфига.
-
-Особые метки собираются блоком "merge" того же файла: группа — это список
-тэгов целей и порог min_matches. Сервер, прошедший порог, помечается в БД
-одним общим тегом вместо тегов группы. Пример: [Global] — любые 3 из 3 целей
-gstatic / yandex-portal / cloudflare (generate_204). Раньше [Global] требовал
-пройти ВСЕ цели профиля разом, и добавление девятой цели отнимало метку у
-всех разом.
-
-Задержка здесь — это TTFB: время до ЗАГОЛОВКОВ ответа (stream=True), а не
-время выкачивания страницы. Тело обрывается через REACHABILITY_BODY_BYTES.
-Порог — REACHABILITY_MAX_PING_MS (или max_ping_ms цели), и сравнивается
-именно с TTFB: полное время загрузки страницы с порогом пинга не сравнимо
-(openai отвечает 404 за 3.4 с на живом прокси — это нормальный TTFB).
-
-Правила и вердикт (то, чем цель отличается от обычной)
-----------------------------------------------------
-У цели может быть блок "rules" — те же правила, что у браузерной проверки
-сервиса (browser/services.py -> browser/batch.py), и тот же вердикт:
-ok / ban / unknown. Тогда цель проверяется не «по задержке», а по ОТВЕТУ:
-статус и ТЕЛО ответа прогоняются через правила, и вердикт едет в бренч
-pipeline/checkers/builtin/reachability.py -> service_bans — ТУ ЖЕ таблицу,
-которую пишет браузер. Поэтому «api test» и «браузерный тест» — это один и
-тот же тест: одна группа сервисов, одна база, один результат.
-
-Разница только в транспорте: браузер открывает страницу клиентом, а здесь
-идёт HTTP-запрос с ключом из окружения (см. _expand_env). Ключ живёт в
-переменной окружения, а не в конфиге: файл с целями лежит в репозитории.
-
-Задержка у такой цели всё равно меряется (TTFB), но порог к вердикту
-отношения не имеет: сервис, ответивший «регион не поддерживается» за 300 мс,
-НЕ работает, хотя порог прошёл.
+Для целей без rules учитывается время до заголовков ответа (TTFB).
+Для целей с rules вердикт определяется статусом и содержимым ответа.
+Блок merge объединяет метки группы при достижении порога min_matches.
 
 CLI:
   python -m script.reachability_check '<proxy_line>'
@@ -49,7 +12,6 @@ CLI:
 from __future__ import annotations
 
 import json
-import os
 import re
 import socket
 import subprocess
@@ -60,28 +22,18 @@ from pathlib import Path
 
 import requests
 
-# ROOT — папка пакета (код). Рабочие файлы (source/, logs/, config/)
-# лежат в корне репозитория: PROJECT_ROOT. Пути в конфиге — от него же.
-ROOT = Path(__file__).resolve().parents[1]
-PROJECT_ROOT = ROOT.parent
-
+from config.config import secret_value
 from config.settings import get_settings
 
-from script.logger_utils import get_project_logger
+from pipeline.logging_setup import get_logger
 from script.core import release_ports, reserve_ports
 from script.batch_singbox import (
-    build_batch_config, normalize_key, parse_outbound,
+    build_batch_config, parse_outbound,
     ports_ready, start_singbox, stop_singbox,
 )
 
-LOGGER = get_project_logger("reachability_check")
+LOGGER = get_logger("reachability_check")
 
-# --- Параметры probing -------------------------------------------------------
-# Таймаут CONNECT одного целевого запроса, сек. Остальные параметры — из
-# настроек, и читаются они в точке использования: REACHABILITY_TIMEOUT в
-# _probe_target, REACHABILITY_BODY_* там же, REACHABILITY_MAX_PING_MS в
-# load_targets/_probe_target/_log_probe_stats, а параллелизм внутри одного
-# прокси (REACHABILITY_PER_PROXY_CONCURRENCY) — в _run_batch.
 PROBE_CONNECT_TIMEOUT = 4.0
 # Ожидание готовности inbound-портов при старте sing-box, сек.
 STARTUP_WAIT_SECONDS = 10.0
@@ -94,15 +46,10 @@ BROWSER_UA = (
 )
 
 # --- Правила API-целей -------------------------------------------------------
-#: Исходы, которыми может закончиться проба. Те же три слова, что у браузерной
-#: проверки сервиса и у таблицы service_bans: сервис работает, сервис отказал,
-#: неизвестно.
 API_OK = "ok"
 API_BAN = "ban"
 API_UNKNOWN = "unknown"
 
-#: Подстановка $env:ИМЯ и $env:ИМЯ:префикс в заголовках целей. Ключ API нельзя
-#: держать в config/reachability_targets.json: файл лежит в репозитории.
 _ENV_REF = re.compile(r"\$env:([A-Za-z_][A-Za-z0-9_]*)")
 #: $env:ИМЯ:префикс — «Bearer » перед ключом и тому подобное.
 _ENV_REF_PREFIXED = re.compile(r"\$env:([A-Za-z_][A-Za-z0-9_]*):([^\s]*)")
@@ -124,53 +71,25 @@ _RULE_CONDITION_KEYS = frozenset({
 
 # --- Подстановка секретов и разбор ответа по правилам -------------------------
 def _expand_env(text: str) -> str:
-    """Раскрывает $env:ИМЯ (и $env:ИМЯ:префикс) в строке заголовка.
-
-    Ключи API не лежат в config/reachability_targets.json: файл — часть
-    репозитория, а ключ — секрет. Поэтому в конфиге стоит ссылка на переменную
-    окружения ("Authorization": "$env:OPENROUTER_API_KEY:Bearer "), а значение
-    подставляется здесь, в момент запроса.
-
-    Неизвестная переменная даёт ПУСТУЮ строку, а не "$env:X" в заголовке:
-    отправлять сервису литерал "$env:X" бессмысленно, и лучше получить
-    честный отказ по ключу, чем загадочный ответ.
-    """
+    """Подставляет секрет по имени, пропускает пустые значения."""
     if not text or "$env:" not in text:
         return text
 
     def with_prefix(match: re.Match) -> str:
-        value = os.environ.get(match.group(1), "")
+        value = secret_value(match.group(1))
         if not value:
             return ""
-        # Префикс отделяется от ключа РОВНО ОДНИМ пробелом.
-        #
-        # Тут была ошибка, стоившая целой цели: хвостовой пробел из шаблона
-        # ("...:Bearer ") попадал в ЗНАЧЕНИЕ заголовка, а requests такое
-        # значение отвергает — InvalidHeader "Invalid leading whitespace" —
-        # и проба падала ДО запроса. Со стороны это выглядело как «сервис не
-        # ответил»: ни статуса, ни тела, вердикт unknown у ВСЕХ серверов.
-        # Теперь в конфиге пишется "$env:OPENROUTER_API_KEY:Bearer" (без
-        # пробела), а разделитель ставится здесь и только между частями.
         prefix = match.group(2).strip()
         return (prefix + " " + value) if prefix else value
 
     def plain(match: re.Match) -> str:
-        return os.environ.get(match.group(1), "")
+        return secret_value(match.group(1))
 
     # Сначала форма с префиксом: у неё в шаблоне есть двоеточие, и обычная
     # замена съела бы имя переменной вместе с ним.
     text = _ENV_REF_PREFIXED.sub(with_prefix, text)
     text = _ENV_REF.sub(plain, text)
-    # Остатки ссылок вычищаются ЦЕЛИКОМ, даже если имя переменной записано
-    # так, что регексп его не разобрал (кириллица, дефис). Отправлять сервису
-    # литерал "$env:НЕТ_ТАКОЙ" бессмысленно: он уйдёт в заголовок как ключ,
-    # сервис ответит 401, и это будет выглядеть как «сервис не пускает», хотя
-    # на самом деле не подставилась переменная.
-    text = _ENV_REF_ANY.sub("", text)
-    # Хвостовой пробел срезается у ВСЕГО значения: даже если он остался от
-    # шаблона или от самого ключа, requests отвергнет заголовок целиком
-    # (Invalid leading whitespace) и проба не уйдёт вовсе.
-    return text.strip()
+    return _ENV_REF_ANY.sub("", text).strip()
 
 
 def expand_headers(headers: dict | None) -> dict:
@@ -336,7 +255,7 @@ def load_targets(path: str | Path | None = None) -> list[dict]:
 
     Блок "rules" (может быть и вложен в "api") превращает цель из «дотянулся
     по задержке» в «сервис работает / отказал»: вердикт считается по статусу и
-    телу ответа. Цели без правил работают как раньше — по TTFB.
+    телу ответа. Для целей без правил используется TTFB.
     """
     path = Path(path) if path else Path(str(get_settings().paths.reachability_targets_file))
     if not path.exists():
@@ -506,12 +425,6 @@ def warn_about_missing_merge_targets(rules: list[dict],
     return missing
 
 
-# --- Кэш в рамках одного запуска --------------------------------------------
-_profile_cache: dict[str, dict | None] = {}
-_cache_lock = threading.Lock()
-
-
-# --- Разбор прокси и сборка батч-конфига (как в country_check) --------------
 # --- Reachability-проба конкретного порта по всем целям ----------------------
 def _drain_body(resp, *, max_bytes: int, max_seconds: float,
                 keep: bool = False, markers: list[str] | None = None):
@@ -679,17 +592,7 @@ def _probe_port(port: int, targets: list[dict], *,
 def _probe_single(port: int, target: dict, *,
                   max_ping_ms: int | None = None,
                   gate: threading.Semaphore | None = None) -> tuple[str, dict]:
-    """Одна проба: один прокси — одна цель.
-
-    Раньше все цели обходились последовательно внутри одного прокси, и батч
-    из двух серверов с восемью целями растягивался на 80+ секунд: каждая цель
-    ждала своего connect+read таймаута по очереди. Теперь цели независимы и
-    уходят в общий пул потоков.
-
-    gate — семафор на конкретный прокси: не даёт нескольким целям одновременно
-    открывать соединения через один узел, иначе в замер TTFB попадает очередь
-    внутри sing-box (см. REACHABILITY_PER_PROXY_CONCURRENCY).
-    """
+    """Проверяет одну цель. Семафор ограничивает число запросов через один узел."""
     if gate is None:
         return target["name"], _probe_target(port, target, max_ping_ms=max_ping_ms)
     with gate:
@@ -724,8 +627,8 @@ def _run_batch(items: list[tuple[str, int]], results: dict[str, dict],
     for e, p in zip(active, ports):
         e["port"] = p
 
-    config = build_batch_config(active, ROOT / str(get_settings().paths.countrytest_template))
-    config_path = PROJECT_ROOT / "source" / "tests" / f"reach_batch_{items[0][1]}_{len(items)}.json"
+    config = build_batch_config(active, get_settings().paths.countrytest_template)
+    config_path = get_settings().paths.sing_box_output_dir / f"reach_batch_{items[0][1]}_{len(items)}.json"
     proc = start_singbox(config, config_path)
 
     started_ok = False
@@ -832,21 +735,7 @@ def batch_reachability_check(proxy_lines: list[str], *,
         all_targets = [t for t in all_targets if t["name"] in wanted]
 
     results: dict[str, dict] = {}
-    pending: list[str] = []
-    seen_keys: set[str] = set()
-
-    with _cache_lock:
-        for raw in proxy_lines:
-            line = str(raw).strip()
-            if not line:
-                continue
-            key = normalize_key(line)
-            if key in _profile_cache:
-                cached = _profile_cache[key]
-                results[line] = dict(cached) if cached else {"error": "кэш запуска", "targets": {}}
-                continue
-            seen_keys.add(key)
-            pending.append(line)
+    pending = list(dict.fromkeys(line for raw in proxy_lines if (line := str(raw).strip())))
 
     if not pending:
         return results
@@ -866,13 +755,6 @@ def batch_reachability_check(proxy_lines: list[str], *,
             time.monotonic() - batch_started,
         )
     _log_probe_stats(results, all_targets, max_ping_ms)
-
-    with _cache_lock:
-        for line in pending:
-            res = results.get(line)
-            key = normalize_key(line)
-            if res and res.get("targets"):
-                _profile_cache[key] = dict(res)
 
     return results
 
@@ -945,23 +827,7 @@ def _reached_tags(targets: list[dict], reach_result: dict[str, dict]) -> list[st
 
 def service_pings(targets: list[dict], reach_result: dict[str, dict],
                   merge_rules: list[dict] | None = None) -> dict[str, int]:
-    """Задержка до каждой ДОСТИГНУТОЙ цели: {"youtube": 200, "google": 100}.
-
-    Профиль (список тегов) говорит только «цель достигнута». Для отбора
-    лучших нужна сама цифра: у двух серверов с тегом [youtube] задержки
-    различаются в десятки раз, и по тегу этого не видно. Раньше TTFB
-    выбрасывался сразу после сравнения с порогом.
-
-    Пишутся только УСПЕШНЫЕ пробы: задержка неудачной — это время ожидания
-    таймаута (секунды), а не отклик сервиса. Попади она в базу, «лучшим»
-    стал бы тот, кто отвечает медленнее всех.
-
-    Замеры групп merge пишутся ПОД ИМЕНЕМ ГРУППЫ, а не её целей: для отбора
-    внутри группы [Global] нужен один признак, а теги её целей в профиле
-    свёрнуты, и отдельного «gstatic-best» в конфиге не будет. Берётся
-    лучший (минимальный) замер группы: сервер отзывчив к группе, если
-    хотя бы одна её цель отвечает быстро.
-    """
+    """Минимальная задержка для каждой успешной цели и группы."""
     if merge_rules is None:
         merge_rules = load_merge_rules()
     out: dict[str, int] = {}
@@ -982,16 +848,7 @@ def service_pings(targets: list[dict], reach_result: dict[str, dict],
         if ms < 0:
             continue
         tag = str(t.get("tag") or t["name"])
-        # Замер пишется И ПОД ТЕГОМ ЦЕЛИ, и (для целей группы merge) под
-        # именем группы — оба нужны, и вот почему.
-        #
-        # Группа merge сворачивает теги ТОЛЬКО когда набран её порог
-        # (3 из 3): сервер, прошедший одну cloudflare, сохраняет тег
-        # [cloudflare]. Если писать замер лишь под именем группы, такой
-        # сервер получит {"Global": 250} при профиле "cloudflare" — и отбор
-        # не найдёт замера для группы [cloudflare] никогда. На боевой базе
-        # это выглядело так: cloudflare есть у 36 серверов, а
-        # [cloudflare-best] не появляется ни у одного.
+        # Оставляем замер цели и отдельно минимум группы для ранжирования.
         prev = out.get(tag)
         if prev is None or ms < prev:
             out[tag] = ms
@@ -1071,16 +928,7 @@ def profile_to_tags(targets: list[dict], reach_result: dict[str, dict],
 
 
 def service_verdicts(targets: list[dict], reach_result: dict[str, dict]) -> dict[str, dict]:
-    """Вердикты целей-сервисов: {"gemini": {verdict, reason, status, ttfb_ms}}.
-
-    Отдаются ТОЛЬКО цели с правилами (блок rules/api) — обычные цели профиля
-    сюда не попадают, у них нет вердикта, есть только «дотянулся».
-
-    Эти вердикты идут в бренч чекера-дополнения, оттуда в service_bans и в
-    service_pings — ровно туда же, куда пишет браузерная проверка. Это и есть
-    «одна логика»: словарь вердиктов (ok/ban/unknown) общий, отличаются только
-    транспорт пробы и таблица целей.
-    """
+    """Вердикты целей, для которых заданы правила проверки ответа."""
     out: dict[str, dict] = {}
     for t in targets:
         if not t.get("rules"):
@@ -1098,21 +946,6 @@ def service_verdicts(targets: list[dict], reach_result: dict[str, dict]) -> dict
             "answered": entry.get("status") is not None,
         }
     return out
-
-
-def profile_is_global(targets: list[dict], reach_result: dict[str, dict],
-                      merge_rules: list[dict] | None = None,
-                      global_tag: str | None = None) -> bool:
-    """True, если прокси набрал группу с тегом Global (кандидат на [Global]).
-
-    Раньше здесь было «достиг ВСЕХ целей списка»: порог задавала не цель, а
-    весь профиль, и стоило добавить девятую цель — метка [Global] пропадала
-    у всех. Теперь порог берётся из группы merge (три generate_204), а
-    остальные цели на неё не влияют.
-    """
-    if global_tag is None:
-        global_tag = str(getattr(get_settings().reach, "global_tag", "") or "Global")
-    return global_tag in profile_merge_tags(targets, reach_result, merge_rules)
 
 
 if __name__ == "__main__":

@@ -48,9 +48,8 @@ def clash2v2ray(share_link):
             vmess_base64 = base64.b64encode(vmess_json).decode('utf-8')
             link = f"vmess://{vmess_base64}"
             return link
-        except:
-            pass
-        # TODO
+        except (KeyError, AttributeError, TypeError, ValueError, IndexError):
+            return ""
     elif share_link['type'] == 'ss':
         ss_info = {
             "cipher": share_link['cipher'],
@@ -115,7 +114,6 @@ def clash2v2ray(share_link):
         else:
             link += f"#{ss_info['name']}"
         return link
-        # TODO
     elif share_link['type'] == 'ssr':
         ssr_info = {
             "server": share_link['server'],
@@ -132,7 +130,6 @@ def clash2v2ray(share_link):
         base_link = base64.b64encode("{server}:{port}:{protocol}:{cipher}:{obfs}:{password}/?obfsparam={obfsparam}&protoparam={protoparam}&remarks={remarks}&group={group}".format(**ssr_info).encode('utf-8')).decode('utf-8')
         link = f"ssr://{base_link}"
         return link
-        # TODO
     elif share_link['type'] == 'trojan':
         trojan_info = {
             "password": share_link['password'],
@@ -175,7 +172,6 @@ def clash2v2ray(share_link):
         else:
             link += f"#{trojan_info['name']}"
         return link
-        # TODO
     elif share_link['type'] == 'vless':
         vless_info = {
             "uuid": share_link['uuid'],
@@ -226,7 +222,6 @@ def clash2v2ray(share_link):
         else:
             link += f"#{vless_info['name']}"
         return link
-        # TODO
     elif share_link['type'] == 'tuic':
         link = "tuic://{uuid}:{password}@{server}:{port}?alpn={alpn}&allow_insecure={allowInsecure}&disable_sni={disable_sni}&sni={sni}&udp_relay_mode={udp_relay_mode}&congestion_control={control}#{name}".format(
         uuid = share_link['uuid'],
@@ -242,7 +237,6 @@ def clash2v2ray(share_link):
         name = share_link['name'].encode('utf-8', 'surrogatepass').decode('utf-8')
         )
         return link
-        # TODO
     elif share_link['type'] == 'hysteria':
         link = "hysteria://{server}:{port}?protocol={protocol}&auth={auth}&alpn={alpn}&insecure={allowInsecure}&peer={sni}&upmbps={upmbps}&downmbps={downmbps}&obfs={obfs}#{name}".format(
         server = share_link['server'],
@@ -258,7 +252,6 @@ def clash2v2ray(share_link):
         name = share_link['name'].encode('utf-8', 'surrogatepass').decode('utf-8')
         )
         return link
-        # TODO
     elif share_link['type'] == 'hysteria2':
         link = "hysteria2://{auth}@{server}:{port}{ports}?insecure={allowInsecure}&obfs={obfs}&obfs-password={obfspassword}&pinSHA256={fingerprint}&sni={sni}&alpn={alpn}&upmbps={upmbps}&downmbps={downmbps}#{name}".format(
         auth = share_link.get('password', share_link.get('auth', '')),
@@ -276,7 +269,6 @@ def clash2v2ray(share_link):
         name = share_link['name'].encode('utf-8', 'surrogatepass').decode('utf-8')
         )
         return link
-        # TODO
     elif share_link['type'] == 'wireguard':
         warp_info = {
             "server": share_link['server'],
@@ -305,7 +297,6 @@ def clash2v2ray(share_link):
             else:
                 link = "wg://{server}:{port}?publicKey={publicKey}&privateKey={privateKey}&presharedKey={presharedKey}&ip={ip}&udp=1#{name}".format(**warp_info)
         return link
-        # TODO
     elif share_link['type'] == 'http':
         http_info = {
             "server": share_link['server'],
@@ -324,7 +315,6 @@ def clash2v2ray(share_link):
         if share_link.get('name'):
             link += f"#{share_link['name']}"
         return link
-        # TODO
     elif share_link['type'] == 'socks5':
         socks5_info = {
             "server": share_link['server'],
@@ -341,7 +331,6 @@ def clash2v2ray(share_link):
         if share_link.get('name'):
             link += f"#{share_link['name']}"
         return link
-        # TODO
     elif share_link['type'] == 'anytls':
         link = "anytls://{auth}@{server}:{port}?idleSessionCheckInterval={idleSessionCheckInterval}&idleSessionTimeout={idleSessionTimeout}&minIdleSession={minIdleSession}&alpn={alpn}&fp={fp}&insecure={allowInsecure}&peer={sni}#{name}".format(
         server = share_link['server'],
@@ -357,5 +346,4 @@ def clash2v2ray(share_link):
         name = share_link['name'].encode('utf-8', 'surrogatepass').decode('utf-8')
         )
         return link
-        # TODO
     return link

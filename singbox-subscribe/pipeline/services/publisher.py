@@ -50,6 +50,8 @@ class PublisherService(Service):
             return "выключена"
         started = time.monotonic()
         report = await self._stage.run(self.db, deploy=self.deploy)
+        if not report["ok"]:
+            raise RuntimeError(report["error"])
         self.publishes += 1
         wl = report.get("whitelist", 0)
         return (

@@ -17,9 +17,6 @@
     не ответил (DEAD)   -> available=0, stable падает
     молчал (NO_RESULT)  -> ничего не пишем, сервер возвращается в очередь
     сломан конфиг       -> батч делится пополам, виновник ищется рекурсивно
-
-Последние два случая раньше не отличались от «сервер мёртв» — из-за этого сбой
-одного батча выглядел как массовая гибель серверов.
 """
 
 from __future__ import annotations
@@ -32,6 +29,7 @@ from typing import TYPE_CHECKING, Sequence
 from pipeline.batch import BatchClock, BatchOutcome, BatchReport, plan_batches
 from pipeline.collector import Verdict
 from pipeline.logging_setup import get_logger
+from utils.identity import normalize_proxy_key
 
 if TYPE_CHECKING:  # pragma: no cover
     from pipeline.database import Database, QueueItem
@@ -249,16 +247,12 @@ class BatchDispatcher:
             return
         from pipeline.stages.writer import format_line
 
-        # stable нужен лишь для серверов этого батча: из них формируется
-        # текст строки (суффикс -stable-N). Раньше тут читалась ВСЯ таблица
-        # на каждый батч — на инструментированном прогоне это была половина
-        # всего времени, потраченного на базу.
         batch_keys: list[str] = []
         for report in reports:
             for tag in report.verdicts:
                 raw = report.tag_to_line.get(tag)
                 if raw:
-                    batch_keys.append(_key_of(raw))
+                    batch_keys.append(normalize_proxy_key(raw))
         stable_map = await self.db.load_stable_for(batch_keys)
         # Сколько раз сервер уже возвращали в очередь без вердикта.
         by_line: dict[str, int] = {}
@@ -292,7 +286,7 @@ class BatchDispatcher:
                 if not raw or verdict.verdict is Verdict.NO_RESULT:
                     continue
                 self._serial += 1
-                key = _key_of(raw)
+                key = normalize_proxy_key(raw)
                 prev = stable_map.get(key, self.new_server_stable)
                 from script.server_store import compute_next_state
 
@@ -327,13 +321,7 @@ class BatchDispatcher:
                 seen_retry.setdefault(line, None)
             unparsable = []
 
-        # Лимит попыток считаем ПОСЛЕ страховки, а не до неё.
-        #
-        # Раньше было наоборот, и это давало вечный цикл: строки, которые
-        # страховка вернула в очередь, попадали в seen_retry уже ПОСЛЕ подсчёта
-        # лимита — до него они не доходили никогда и крутились бесконечно.
-        # Ровно так ShadowsocksR-строки и «уходили в чёрный список» каждый
-        # цикл, ни разу туда не попав.
+        # Ограничение повторов распространяется и на возвращённые выше строки.
         exhausted = [line for line in seen_retry if by_line.get(line, 0) >= self.max_retries]
         for line in exhausted:
             seen_retry.pop(line, None)
@@ -372,13 +360,13 @@ class BatchDispatcher:
 def make_dispatcher(
     db: "Database | None" = None,
     *,
-    batch_size: int = 100,
-    slots: int = 2,
-    timeout: float = 20.0,
-    startup: float = 10.0,
+    batch_size: int | None = None,
+    slots: int | None = None,
+    timeout: float | None = None,
+    startup: float | None = None,
     urltest: str = "",
-    max_attempts: int = 2,
-    max_retries: int = 3,
+    max_attempts: int | None = None,
+    max_retries: int | None = None,
     sink=None,
 ) -> BatchDispatcher:
     """Собирает диспетчер с настройками по умолчанию из конфигурации."""
@@ -393,27 +381,21 @@ def make_dispatcher(
 
     return BatchDispatcher(
         db,
-        batch_size=batch_size or get_settings().pipeline.batch_size,
-        slots=slots,
-        timeout=timeout or get_settings().pipeline.check_timeout,
-        startup=startup or get_settings().pipeline.batch_startup,
-        max_attempts=max_attempts or get_settings().pipeline.max_attempts,
-        max_retries=max_retries or get_settings().pipeline.max_retries,
-        singbox_path=Path(get_settings().paths.sing_box_path),
-        template_path=Path(get_settings().paths.urltest_template),
-        config_dir=Path(get_settings().paths.sing_box_output_dir),
-        urltest=urltest or get_settings().urltest.url,
+        batch_size=batch_size or settings.pipeline.batch_size,
+        slots=slots or settings.singbox.check_workers,
+        timeout=timeout or settings.pipeline.check_timeout,
+        startup=startup or settings.pipeline.batch_startup,
+        max_attempts=max_attempts or settings.pipeline.max_attempts,
+        max_retries=settings.pipeline.max_retries if max_retries is None else max_retries,
+        singbox_path=Path(settings.paths.sing_box_path),
+        template_path=Path(settings.paths.urltest_template),
+        config_dir=Path(settings.paths.sing_box_output_dir),
+        urltest=urltest or settings.urltest.url,
         sink=sink,
         archive_root=archive_root,
         archive_level=archive_level,
         archive_limit=archive_limit,
     )
-
-
-def _key_of(raw: str) -> str:
-    from script.downloader import normalize_proxy_key
-
-    return normalize_proxy_key(raw)
 
 
 def _protocol(line: str) -> str:

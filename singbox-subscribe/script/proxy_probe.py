@@ -27,13 +27,13 @@ from pathlib import Path
 from typing import Callable, Iterable, Sequence
 
 from config.settings import get_settings
-from script.logger_utils import get_project_logger
+from pipeline.logging_setup import get_logger
 from script.core import release_ports, reserve_ports
 from script.batch_singbox import (
     build_batch_config, parse_outbound, ports_ready, start_singbox,
 )
 
-LOGGER = get_project_logger("proxy_probe")
+LOGGER = get_logger("proxy_probe")
 
 # Ожидание готовности inbound-портов при старте sing-box, сек.
 STARTUP_WAIT_SECONDS = 10.0
@@ -62,13 +62,7 @@ def stop_singbox(proc) -> None:
     if proc is None:
         return
     try:
-        # На Windows сначала снимаем ДЕРЕВО, а не сам процесс.
-        # Раньше порядок был обратный: terminate(), и если он отработал
-        # успешно (а на Windows он обычно успешен), функция выходила по
-        # return — так и не дойдя до taskkill /T. Дочери при этом оставались
-        # жить: замером найдено 10 осиротевших sing-box.exe, старейший
-        # работал 3.5 суток и держал listen-порт, из-за чего следующие
-        # запуски не могли забиндиться и «батч не стартовал».
+        # В Windows дерево процессов нужно завершить, пока доступен PID родителя.
         if os.name == "nt":
             subprocess.run(
                 ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
@@ -142,9 +136,6 @@ def run_probe_batch(
         started_ok = ports_ready([e["port"] for e in entries], STARTUP_WAIT_SECONDS)
 
     if not started_ok:
-        # Причина отказа раньше была НЕВИДИМА: вывод sing-box уходил в пустоту,
-        # и в логе оставалось только «не стартовал». Теперь, если включён
-        # SINGBOX_CAPTURE_LOG, рядом с конфигом лежит его вывод — читаем.
         why = ""
         try:
             from script.batch_singbox import last_output
@@ -164,10 +155,6 @@ def run_probe_batch(
                 len(items), alive, not started_ok, (" | " + why) if why else "",
                 mid, len(items) - mid,
             )
-            # results НЕ кладём в half: он уже передан позиционно вторым
-            # аргументом. Раньше ключ был здесь, и вызов падал с
-            # "got multiple values for argument 'results'" — то есть ветка
-            # деления не делила батч, а роняла весь прогон чекера.
             half = dict(
                 probe=probe, concurrency=concurrency,
                 template_path=template_path, config_dir=config_dir,

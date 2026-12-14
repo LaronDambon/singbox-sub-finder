@@ -1,22 +1,14 @@
-"""Проверяющие алгоритмы серверов.
-
-Публичный вход:
-
-    from pipeline.checkers import Checker, CheckOutcome, CheckResult, build_checkers
-
-Свои алгоритмы кладутся файлами в ``pipeline/checkers/custom/`` — реестр
-подхватывает их автоматически, ничего регистрировать не нужно.
-"""
-
-from __future__ import annotations
+"""Интерфейс встроенных и пользовательских чекеров из user/checkers/."""
 
 from pipeline.checkers.base import (
     CheckContext,
     CheckOutcome,
     CheckResult,
     Checker,
+    CheckerError,
     FunctionChecker,
     available_lines,
+    run_checker,
 )
 from pipeline.checkers.registry import (
     build as build_checkers,
@@ -30,10 +22,12 @@ __all__ = [
     "CheckOutcome",
     "CheckResult",
     "Checker",
+    "CheckerError",
     "FunctionChecker",
     "available_lines",
     "build_checkers",
     "describe",
     "discover",
+    "run_checker",
     "sort_checkers",
 ]

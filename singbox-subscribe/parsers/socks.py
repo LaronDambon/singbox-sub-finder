@@ -18,7 +18,7 @@ def parse(data):
     }
     try:
         netloc = (tool.b64Decode(server_info.netloc)).decode()
-    except:
+    except ValueError:
         netloc = server_info.netloc
     try:
         if '@' in netloc:
@@ -39,7 +39,7 @@ def parse(data):
         if not (node.get('server') and node.get('server_port')):
             return None
         return (node)
-    except Exception:
+    except (ValueError, AttributeError, IndexError):
         # Битые строки (порт = '13482&security=tls...' и т.п.) — пропускаем,
         # а не роняем разбор.
         return None

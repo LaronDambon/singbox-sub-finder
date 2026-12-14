@@ -1,63 +1,51 @@
-.vercel
+# Local runtime data and private configuration
+/user/
+/.migrate-*/
+/config.yaml
+/config/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
 *.log
 logs/
-tests/
-*.pyc
-__pycache__
+output/
 source/
-
-# Секреты: ключи и токены живут ТОЛЬКО здесь и не коммитятся.
-# Обычные настройки — в config.yaml в корне репозитория, он коммитится.
-# Environments
 .env
-.venv
+.env.*
+!.env.example
+*.sqlite
+*.sqlite3
+*.sqlite*-wal
+*.sqlite*-shm
+*.key
+*.p12
+.agent/
+
+# Python
+.venv/
 env/
 venv/
 ENV/
 env.bak/
 venv.bak/
-# Времянки sing-box: батч-конфиги (batch_*.json), конфиги refine/browser-проверок
-# и вывод запущенных процессов (.out.log). Всё генерируемое лежит в ОДНОМ
-# каталоге .tmp_singbox/ ВНУТРИ пакета, поэтому правило одно и каталог можно
-# чистить целиком, не задевая бинарники sing-box в sing-box/.
-#
-# Раскладка: пакет singbox-subscribe/ — это код; рядом с ним лежат рабочие
-# каталоги пользователя: config/ (шаблоны, подписки), source/ (база, списки),
-# logs/, output/. Всё, что меняется прогоном, — под игнором.
+*.pyc
+__pycache__/
+
+# Legacy and temporary directories
+.vercel
 singbox-subscribe/.tmp_singbox/
-# Старые места, куда эти файлы писались до переезда: подчищаем хвосты.
 singbox-subscribe/sing-box/merged_config.json
 singbox-subscribe/sing-box/batch_*.json
 singbox-subscribe/sing-box/refine_*.json
 singbox-subscribe/sing-box/browser_*.json
 singbox-subscribe/sing-box/*.out.log
-source/tests/
-output/
-
-# Test & benchmark artifacts
 singbox-subscribe/.tmp_tests/
 singbox-subscribe/_bench_tmp/
 _pipeline_test_tmp/
-_pipeline_test_tmp_*
-*.db-wal
-*.db-shm
-*.db-journal
+_pipeline_test_tmp_*/
 
-# Singbox subscribe config templates
-sbc-1.14-ray-phone.json
-sbc-1.14-ray-pc.json
-sbc-1.14-ray-tab.json
-sbc-1.14-nika-phone.json
-sbc-1.14-nika-tab.json
-sbc-1.14-server.json
-singbox-subscribe/tests/test_pipeline_core.py
-
-# Рабочая папка агента: временные скрипты, логи прогонов, черновики.
-# Всё, что кладётся сюда, НЕ коммитится и не мешает деплою.
-.agent/
-# Внутренний браузер: сессии и куки. Основная защита в том, что папка сессий
-# лежит ВНЕ репозитория (см. singbox-subscribe/browser/paths.py). Эти правила —
-# вторая линия, на случай если кто-то переопределил BROWSER_SESSIONS_DIR внутрь.
+# Browser profiles and private keys
 .sessions/
 browser-profiles/
 **/browser/.sessions/
@@ -65,6 +53,5 @@ browser-profiles/
 *cookies*.json
 storage_state.json
 **/storage.enc
-# Файлы переноса сессии браузера (экспорт cookies, зашифрованы паролем)
 *.session
 .master

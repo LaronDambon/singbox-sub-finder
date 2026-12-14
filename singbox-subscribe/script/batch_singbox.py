@@ -1,17 +1,9 @@
-"""Запуск батча sing-box: сборка конфига, порты, старт, ожидание.
-
-Раньше эти пять функций лежали копией в script/reachability_check.py
-и script/country_check.py — тела совпадали, различались только докстринги
-и местный алиас импорта time. Копии разъезжались: правка в одной не
-доезжала до другой. Здесь одна реализация, оба чекера её импортируют.
-
-Совпадение тел проверено сравнением деревьев AST без докстрингов —
-глазами такое расхождение не видно.
-"""
+"""Общие операции сборки и запуска батча для встроенных проверок."""
 
 from __future__ import annotations
 
 import json
+import logging
 import os
 import socket
 import subprocess
@@ -20,52 +12,30 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from config.settings import get_settings
-from script.core import reserve_ports
-from script.logger_utils import get_project_logger
+from script import core
+from utils.identity import normalize_proxy_key as normalize_key
 
-LOGGER = get_project_logger("batch_singbox")
-
-
-def normalize_key(raw_line: str) -> str:
-    """Стабильный ключ прокси без учёта имени/тэга (для кэша)."""
-    from script.downloader import normalize_proxy_key
-
-    return normalize_proxy_key(raw_line)
+LOGGER = logging.getLogger("singbox.batch_singbox")
 
 
 def parse_outbound(proxy_line: str, index: int, used_tags: set[str]):
-    """Парсит строку прокси в outbound-dict sing-box (через парсеры core).
-
-    Возвращает (outbound|None, error|None). WireGuard выносится отдельно:
-    новые версии sing-box требуют его в "endpoints".
-    """
-    from script import core
-
-    previous_providers = core.providers
+    """Разбирает первый узел строки и назначает уникальный тег в пределах батча."""
     try:
-        core.init_parsers()
-        core.providers = {"exclude_protocol": "", "subscribes": []}
-
         nodes = core.get_nodes(proxy_line)
-        if not nodes:
-            return None, "не удалось распарсить прокси"
-        node = nodes[0]
-        if not isinstance(node, dict):
-            return None, "не удалось распарсить прокси"
-
-        tag = str(node.get("tag") or "").strip() or f"c{index}"
-        base_tag = tag
-        n = 0
-        while tag in used_tags:
-            n += 1
-            tag = f"{base_tag}~{n}"
-        used_tags.add(tag)
-        node["tag"] = tag
-        return node, None
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # Сбой одного парсера не прерывает батч.
         return None, f"ошибка разбора: {exc}"
-    finally:
-        core.providers = previous_providers
+    if not nodes or not isinstance(nodes[0], dict):
+        return None, "не удалось распарсить прокси"
+    node = nodes[0]
+    tag = str(node.get("tag") or "").strip() or f"c{index}"
+    base_tag = tag
+    n = 0
+    while tag in used_tags:
+        n += 1
+        tag = f"{base_tag}~{n}"
+    used_tags.add(tag)
+    node["tag"] = tag
+    return node, None
 
 
 def build_batch_config(entries: list[dict], template_path: Path) -> dict:
@@ -120,13 +90,8 @@ def build_batch_config(entries: list[dict], template_path: Path) -> dict:
     return config
 
 
-#: Ловим ли вывод sing-box в файл. Включается переменной окружения
-#: SINGBOX_CAPTURE_LOG: без неё поведение прежнее (DEVNULL).
-#: Зачем: раньше причина «батч не стартовал» была НЕВИДИМА — stderr уходил в
-#: пустоту, и оставалось только гадать. С включённым логом видно настоящую
-#: ошибку (занятый порт, битая строка, отказ парсера конфига).
 def _capture_enabled() -> bool:
-    return bool((os.environ.get("SINGBOX_CAPTURE_LOG") or "").strip())
+    return bool(get_settings().singbox.capture_log)
 
 
 def start_singbox(config: dict, config_path: Path):
@@ -136,11 +101,7 @@ def start_singbox(config: dict, config_path: Path):
         with config_path.open("w", encoding="utf-8") as fh:
             json.dump(config, fh, ensure_ascii=False)
     except PermissionError:
-        # Файл остался от запуска под ДРУГИМ пользователем (типичный случай:
-        # пайплайн когда-то гоняли через sudo, и конфиги батчей принадлежат
-        # root). Каталог свой и доступен на запись — значит достаточно убрать
-        # чужой файл и создать заново. Раньше это роняло весь батч
-        # исключением PermissionError.
+        # У временного файла и его каталога могут быть разные владельцы.
         try:
             config_path.unlink()
         except OSError:
@@ -186,17 +147,7 @@ def last_output(config_path: Path, *, max_chars: int = 600) -> str:
 
 
 def stop_singbox(proc) -> None:
-    """Останавливает sing-box ВМЕСТЕ С ДЕТЬМИ.
-
-    На Windows terminate() убивает только сам процесс: дочерние остаются
-    жить и держат listen-порты. Накопление таких сирот — прямая причина
-    «батч не стартовал»: следующий запуск не может забиндить занятый порт.
-    Замером найдено 10 осиротевших sing-box.exe, старейший работал 3.5 суток.
-
-    Поэтому на Windows дерево снимается taskkill /F /T, и делается это
-    ПЕРВЫМ, а не как запасной вариант после terminate(): успешный terminate()
-    раньше приводил к раннему return, и до taskkill дело не доходило.
-    """
+    """На Windows завершаем дерево процессов, чтобы дочерние процессы освободили порты."""
     if proc is None:
         return
     try:
@@ -210,13 +161,9 @@ def stop_singbox(proc) -> None:
         try:
             proc.wait(timeout=3)
             return
-        except Exception:  # noqa: BLE001 — не умер, добиваем
-            pass
-        proc.kill()
-        try:
-            proc.wait(timeout=3)
-        except Exception:  # noqa: BLE001
-            pass
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        proc.wait(timeout=3)
     except Exception as exc:  # noqa: BLE001
         LOGGER.warning("Не удалось остановить sing-box %s: %s",
                        getattr(proc, "pid", "?"), exc)
@@ -233,20 +180,7 @@ def _port_open(port: int, timeout: float = 0.35) -> bool:
 
 def ports_ready(ports: list[int], deadline_seconds: float,
                 *, poll_interval: float = 0.15) -> bool:
-    """Ждёт, пока ВСЕ порты начнут принимать соединения, в пределах дедлайна.
-
-    Проверка идёт ПАРАЛЛЕЛЬНО. Раньше порты обходились по очереди, по 0.35 с
-    таймаута на каждый, и на каждой итерации цикла список проверялся заново
-    целиком. При 100 inbound'ах один проход занимал до 35 с — то есть дедлайн
-    (10 с) истекал, едва начавшись, и батч объявлялся «не стартовавшим», хотя
-    sing-box в этот момент спокойно поднимался. Именно поэтому делились даже
-    батчи из 6, 3 и 2 прокси: размер тут ни при чём.
-
-    Важно: на Windows connect к ЗАКРЫТОМУ порту на localhost не отдаёт RST
-    мгновенно, а висит весь свой таймаут (замерено: ровно 0.35 с на порт).
-    Поэтому обход идёт параллельно — иначе стоимость прохода равна
-    «число портов x таймаут», и на 100 портах это 35 с.
-    """
+    """Ждёт все локальные порты параллельно в пределах общего дедлайна."""
     remaining = set(ports)
     if not remaining:
         return True

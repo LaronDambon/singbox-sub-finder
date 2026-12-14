@@ -1,42 +1,28 @@
-import argparse
 import base64
 import email.utils
 import hashlib
 import html
 import json
 import logging
-import os
+from http.client import HTTPException
 import re
 import ssl
-import sys
 import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Callable
 
-ROOT = Path(__file__).resolve().parents[1]
-
 from config.settings import get_settings
-from script.logger_utils import get_project_logger
+from pipeline.logging_setup import get_logger
 from utils import tool
-
-PROTOCOL_PREFIXES = (
-    "vmess://", "vless://", "trojan://", "ss://", "ssr://",
-    "tuic://", "hysteria://", "hysteria2://", "hy2://",
-    "socks5://", "socks4://", "wireguard://", "ssh://",
-    "snell://", "brook://", "juicity://",
-)
+from utils.identity import PROTOCOL_PREFIXES, normalize_proxy_key
 
 INSECURE_PATTERN = re.compile(
     r'(?:[?&;]|3%[Bb])(allowinsecure|allow_insecure|insecure)=(?:1|true|yes)(?:[&;#]|$|(?=\s|$))',
     re.IGNORECASE,
 )
 
-# Значения finger-print, при которых sing-box отвергает весь батч конфигов.
-# В Xray/v2rayN 'unsafe' отключает проверку отпечатка, но в sing-box uTLS
-# принимает только конкретные имена ('chrome', 'firefox', ...). 'unsafe' не
-# валиден -> sing-box падает с ошибкой и выбрасывает ВСЕ конфиги в батче,
-# включая рабочие. Такие серверы вырезаем на этапе скачивания/объединения.
+# Некорректный отпечаток одного узла мешает sing-box прочитать весь батч.
 FP_UNSAFE_PATTERN = re.compile(
     r'(?:^|[?&;])(?:fp|fingerprint)=(?:unsafe|none|disabled)(?:[&;#]|[?#]|$)',
     re.IGNORECASE,
@@ -69,8 +55,8 @@ def has_unsafe_fingerprint(line: str) -> bool:
                     val = obj.get(key)
                     if isinstance(val, str) and val.strip().lower() in {"unsafe", "none", "disabled"}:
                         return True
-        except Exception:
-            pass
+        except (ValueError, RecursionError):
+            return False
 
     return False
 
@@ -89,7 +75,7 @@ def fetch_text(url: str, timeout: int = 15, retries: int = 3) -> str:
             )
             with urllib.request.urlopen(request, timeout=timeout, context=ssl.create_default_context()) as response:
                 return response.read().decode("utf-8", errors="replace")
-        except Exception as exc:  # noqa: BLE001
+        except (OSError, HTTPException, ValueError) as exc:
             last_error = exc
             if attempt < retries:
                 continue
@@ -101,7 +87,7 @@ def parse_http_date(value: str | None) -> float | None:
         return None
     try:
         return email.utils.parsedate_to_datetime(value).timestamp()
-    except Exception:
+    except (TypeError, ValueError, OverflowError, OSError):
         return None
 
 
@@ -118,8 +104,8 @@ def read_cache_metadata(local_path: Path) -> dict:
             data = json.load(fh)
         if isinstance(data, dict):
             return data
-    except Exception:
-        pass
+    except (OSError, ValueError, RecursionError):
+        return {}
     return {}
 
 
@@ -166,7 +152,7 @@ def should_download(url: str, local_path: Path) -> bool:
                     return False
 
             return True
-    except Exception:
+    except (OSError, HTTPException, ValueError):
         return True
 
 
@@ -184,8 +170,8 @@ def try_decode_base64(data: str) -> str:
         decoded_text = decoded.decode("utf-8", errors="ignore")
         if any(prefix in decoded_text.lower() for prefix in PROTOCOL_PREFIXES):
             return decoded_text
-    except Exception:
-        pass
+    except ValueError:
+        return data
     return data
 
 
@@ -221,7 +207,7 @@ def build_clean_tag(raw_line: str, seq_counter: int | None = None, include_count
 
 
 def filter_insecure_configs(data: str) -> str:
-    """Удаляет строки с insecure параметры и оставляет корректные конфиги."""
+    """Отбрасывает строки с небезопасными настройками TLS."""
     data = try_decode_base64(data)
 
     pattern = "|".join(prefix.replace("://", "") for prefix in PROTOCOL_PREFIXES)
@@ -258,52 +244,6 @@ def save_partial_file(path: Path, content: str) -> None:
     path.write_text(content, encoding="utf-8")
 
 
-def normalize_proxy_key(raw: str) -> str:
-    """Возвращает стабильный ключ для сравнения прокси без учёта имени/тэга."""
-    value = raw.strip()
-    if not value:
-        return ""
-
-    lower = value.lower()
-    if lower.startswith("vmess://"):
-        try:
-            # Фрагмент (#тэг) не является base64-телом и содержит не-ASCII
-            # (эмодзи-страны и т.п.), которые ломали b64decode и роняли канонический
-            # ключ в fallback, из-за чего один и тот же сервер получал разные ключи.
-            encoded = value[8:].split("#", 1)[0]
-            rem = len(encoded) % 4
-            if rem:
-                encoded += "=" * (4 - rem)
-            payload = base64.b64decode(encoded, validate=False)
-            obj = json.loads(payload.decode("utf-8", errors="ignore") or "{}")
-            if isinstance(obj, dict):
-                cleaned = {k: v for k, v in obj.items() if k not in {"ps", "name", "remark", "label", "fp"}}
-                return "vmess:" + json.dumps(cleaned, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-        except Exception:
-            pass
-        return value.split("#", 1)[0].lower()
-
-    if any(lower.startswith(prefix) for prefix in PROTOCOL_PREFIXES):
-        try:
-            parsed = urllib.parse.urlsplit(value)
-            query = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
-            filtered = []
-            for key, val in query:
-                if key.lower() in {"remarks", "remark", "name", "label", "tag", "n", "fp"}:
-                    continue
-                filtered.append((key, val))
-            cleaned_query = urllib.parse.urlencode(filtered)
-            normalized = urllib.parse.urlunsplit(parsed._replace(query=cleaned_query, fragment=""))
-            return normalized.lower()
-        except ValueError:
-            # Для нестандартных строк с IPv6/другими неочевидными формами URL
-            # достаточно безопасно нормализовать строку вручную.
-            without_fragment = value.split("#", 1)[0]
-            return re.sub(r"(?i)([?&;](?:remarks|remark|name|label|tag|n|fp)=)[^&;#]*", "", without_fragment).lower()
-
-    return value.lower()
-
-
 def _download_source(idx: int, url: str, download_dir: Path) -> dict:
     """Скачивает один источник (или пропускает по кэшу). Потокобезопасно.
 
@@ -328,8 +268,8 @@ def _download_source(idx: int, url: str, download_dir: Path) -> dict:
             )
             with urllib.request.urlopen(request, timeout=15, context=ssl.create_default_context()) as response:
                 write_cache_metadata(file_path, response.headers.get("ETag"), response.headers.get("Last-Modified"))
-        except Exception:
-            pass
+        except (OSError, HTTPException, ValueError) as exc:
+            logging.getLogger(__name__).debug("Не удалось обновить метаданные %s: %s", file_path, exc)
         return {"idx": idx, "path": file_path, "ok": True, "cached": False,
                 "count": len(filtered.splitlines()), "error": None}
     except Exception as exc:  # noqa: BLE001
@@ -343,7 +283,7 @@ def _download_sources_parallel(urls: list[str], download_dir: Path,
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
     results: list[dict] = []
-    workers = max(1, min(int(get_settings().sub.concurrency), len(urls)))
+    workers = max(1, min(int(get_settings().pipeline.download_concurrency), len(urls)))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {
             pool.submit(_download_source, idx, url, download_dir): idx
@@ -375,16 +315,11 @@ def download_sources(
     *,
     logger: logging.Logger | None = None,
 ) -> list[Path]:
-    """Публичная обёртка над параллельной загрузкой источников.
-
-    Этап поиска (pipeline/stages/discovery.py) вызывает только её и дальше сам
-    разбирает файлы: так поиск остаётся отдельным этапом, а не спрятан внутри
-    одной большой функции сборки merge.
-    """
+    """Параллельно загружает источники, оставляя разбор вызывающей стороне."""
     target = Path(download_dir)
     target.mkdir(parents=True, exist_ok=True)
     return _download_sources_parallel(
-        list(urls), target, logger=logger or get_project_logger("discovery"),
+        list(urls), target, logger=logger or get_logger("discovery"),
     )
 
 
@@ -415,154 +350,3 @@ def read_source_lines(
             seen.add(key)
             out.append(clean)
     return out, duplicates
-
-
-def build_merge_from_urls(
-    urls_file: Path | str,
-    output_path: Path | str,
-    log_file: Path | str | None = None,
-    *,
-    logger: logging.Logger | None = None,
-) -> dict[str, object]:
-    """Скачивает подписки и регистрирует серверы в центральной базе (servers.db).
-    Пул проверки остаётся в базе (merge.txt не выгружается); whitelist
-    экспортируется из базы по результату последней проверки
-    (whitelist.txt = available=1)."""
-    urls_file_path = Path(urls_file).resolve()
-    output_path_path = Path(output_path).resolve()
-    log_file_path = Path(log_file).resolve() if log_file else None
-
-    if logger is None:
-        # Единый логгер проекта; файловые обработчики уже настроены в setup_project_logging.
-        logger = get_project_logger("merge_configs")
-
-    logger.info("Старт загрузки подписок в базу")
-    logger.info("URLs file: %s", urls_file_path)
-    logger.info("Output file: %s", output_path_path)
-    if log_file_path:
-        logger.info("Log file: %s", log_file_path)
-
-    download_dir = output_path_path.parent / "downloaded"
-    download_dir.mkdir(parents=True, exist_ok=True)
-
-    try:
-        urls = load_urls(urls_file_path)
-    except Exception as exc:  # noqa: BLE001
-        logger.exception("Не удалось прочитать список URL из %s: %s", urls_file_path, exc)
-        raise
-
-    logger.info("Загружено %d URL-источников (параллельная загрузка)", len(urls))
-    partial_files: list[Path] = _download_sources_parallel(urls, download_dir, logger=logger)
-
-    if not partial_files:
-        logger.warning("Не найдено ни одного валидного промежуточного файла для объединения")
-        return {
-            "output_path": str(output_path_path),
-            "merged_count": 0,
-            "partial_files": [str(path) for path in partial_files],
-            "logger": logger,
-        }
-
-    # --- Центральная база: регистрируем всё скачанное и собираем пул проверки ---
-    from script.server_store import ServerStore
-
-    store = ServerStore(get_settings().paths.servers_db_file)
-
-    source_lines: list[str] = []
-    seen_keys: set[str] = set()
-    for file_path in sorted(partial_files):
-        if not file_path.exists():
-            continue
-        for line in file_path.read_text(encoding="utf-8", errors="replace").splitlines():
-            clean = line.strip()
-            if not clean:
-                continue
-            # Пропускаем серверы с insecure-fingerprint (fp=unsafe и т.п.) —
-            # они ломают батч проверки, потому что sing-box их не принимает.
-            if has_unsafe_fingerprint(clean):
-                continue
-            key = normalize_proxy_key(clean)
-            if not key or key in seen_keys:
-                continue
-            seen_keys.add(key)
-            source_lines.append(clean)
-
-    # Отделяем строки, которые ни один парсер не превращает в узел: проверить
-    # их нельзя, поэтому сразу отправляем в чс, а не в пул проверки. Иначе такой
-    # мусор (битые ss/vless/vmess-ссылки) занимает батчи проверки и засоряет
-    # лог в каждом цикле.
-    #
-    # Кандидаты = всё скачанное + всё, что уже лежит в пуле проверки: мусор мог
-    # накопиться в базе раньше (от удалённых источников или до этого фикса) и
-    # сам по себе из пула не исчезнет — он никогда не проверяется, поэтому
-    # stable у него не меняется.
-    from script import core as core_mod
-
-    candidates = list(source_lines)
-    known_lines = set(source_lines)
-    for row in store.check_pool():
-        line = row["line"]
-        if line and line not in known_lines:
-            known_lines.add(line)
-            candidates.append(line)
-
-    parsable_lines, unparsable_lines = core_mod.split_parsable_lines(candidates)
-    if unparsable_lines:
-        logger.info(
-            "Отфильтровано %d неразбираемых строк (нет парсера/битый формат)",
-            len(unparsable_lines),
-        )
-
-    # Метка прохода: импортированная строка считается «разобранной» в этом
-    # проходе. Без неё сервер, чью строку мы только что взяли из подписки и
-    # ни разу не перепроверили, сохранял бы метку прошлого прохода вместе с
-    # мусором вроде тега, которого больше не ставит ни один чекер.
-    upsert_res = store.upsert_lines(
-        parsable_lines, pass_mark=store.new_pass_mark("import"),
-    )
-    logger.info(
-        "База серверов: добавлено %d новых, обновлено %d известных (источников строк: %d)",
-        upsert_res["added"], upsert_res["updated"], len(parsable_lines),
-    )
-
-    blacklisted = store.blacklist_unparsable(unparsable_lines) if unparsable_lines else 0
-    if blacklisted:
-        logger.info(
-            "Чс: %d неразбираемых серверов исключены из проверки (blacklist)", blacklisted,
-        )
-
-    # merge.txt больше не выгружается: пул проверки живёт в базе (check_pool()),
-    # промежуточного файла между скачиванием и проверкой больше нет. Размер
-    # пула считаем для отчёта, на диск ничего не пишем.
-    pool_rows = store.check_pool()
-    merged_count = sum(
-        1 for row in pool_rows
-        if row["line"] and not has_unsafe_fingerprint(row["line"])
-    )
-
-    # Экспорт whitelist.txt — файловая проекция базы: серверы, ПИНГОВАВШИЕСЯ
-    # в последней проверке (available=1), для внешних потребителей.
-    exported = store.export_whitelist_to_file(
-        get_settings().paths.whitelist_file,
-        global_tag=get_settings().reach.global_tag,
-    )
-    logger.info(
-        "Экспорт whitelist.txt из базы: %d серверов, пинговавшихся в последней проверке",
-        exported,
-    )
-    db_stats = store.stats()
-    logger.info(
-        "Итог: пул проверки %d конфигов в базе (база: %d всего, %d исключено)",
-        merged_count, db_stats["total"], db_stats["excluded"],
-    )
-    logger.info("Завершено успешно")
-    return {
-        "output_path": str(output_path_path),
-        "merged_count": merged_count,
-        "db": db_stats,
-        "upsert": upsert_res,
-        "blacklisted": blacklisted,
-        "whitelist_exported": exported,
-        "partial_files": [str(path) for path in partial_files],
-        "logger": logger,
-    }

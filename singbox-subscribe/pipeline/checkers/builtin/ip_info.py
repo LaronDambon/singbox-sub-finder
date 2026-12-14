@@ -51,29 +51,14 @@ class IpInfoChecker(Checker):
     async def setup(self, ctx) -> None:
         self.enabled = bool(get_settings().ip_info.enabled)
         self.concurrency = max(1, int(get_settings().ip_info.concurrency))
-        self._known = self._load_known()
-
-    @staticmethod
-    def _load_known() -> set[str]:
-        """Ключи серверов, у которых уже проставлены geo-теги."""
-        try:
-            from script.server_store import ServerStore
-
-            store = ServerStore(get_settings().paths.servers_db_file)
-            with store._connect() as conn:  # noqa: SLF001 — свой же класс хранилища
-                rows = conn.execute(
-                    "SELECT DISTINCT key FROM server_tags WHERE kind = 'geo'"
-                ).fetchall()
-            return {str(r["key"]) for r in rows}
-        except Exception:  # noqa: BLE001 — без карты просто проверим всех
-            return set()
+        self._known = await ctx.run_sync(ctx.db.store.geo_keys) if self.enabled else set()
 
     def wants(self, ctx: CheckContext, line: str) -> bool:
         if not self.enabled:
             return False
         if not self._known:
             return True
-        from script.downloader import normalize_proxy_key
+        from utils.identity import normalize_proxy_key
 
         try:
             return normalize_proxy_key(line) not in self._known
@@ -85,16 +70,14 @@ class IpInfoChecker(Checker):
         if not lines:
             return CheckResult(summary="ISP уже известен у всех")
 
-        from script.downloader import normalize_proxy_key
+        from utils.identity import normalize_proxy_key
         from script.ip_info_check import batch_ip_info
 
         LOGGER.info(
             "IP-info: проверяю %d серверов (concurrency=%d)", len(lines), self.concurrency,
         )
-        # Под замком запуска sing-box: модуль пишет общий временный конфиг и
-        # меняет cwd процесса — параллельный запуск небезопасен.
         results = await run_exclusive(
-            batch_ip_info, sorted(lines), concurrency=self.concurrency,
+            batch_ip_info, sorted(lines), concurrency=self.concurrency, store=ctx.db.store,
         )
 
         outcomes: dict[str, CheckOutcome] = {}

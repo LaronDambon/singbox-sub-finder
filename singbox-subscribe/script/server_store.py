@@ -1,6 +1,6 @@
 """Центральная база серверов (SQLite) — единственный источник правды по stable.
 
-Новый режим — «щит» от удаления для серверов, которые хотя бы раз пинговались:
+Правила ротации серверов
   * каждый известный сервер хранится одной записью с ключом normalize_proxy_key;
   * stable — счётчик жизней сервера:
       - новый сервер до первого удачного пинга получает NEW_SERVER_STABLE
@@ -13,11 +13,8 @@
         сервер считается умершим и больше НЕ импортируется из базы;
   * колонка ever_pinged — 1, если сервер пинговался хотя бы раз (отслеживание
     таких конфигов и статистика);
-  * пул проверки (check_pool / merge.txt) — ВСЕ живые серверы: excluded=0
-    и stable >= PURGE_STABLE_BELOW, без ограничений по количеству;
-  * whitelist (whitelist.txt, /api/whitelist) — проекция ПОСЛЕДНЕЙ проверки:
-    сервер пинганулся (available=1) -> добавляется в whitelist, не пинганулся ->
-    не добавляется, но остаётся в пуле проверки, пока жив (stable >= порога).
+  * пул проверки включает записи с excluded=0 и stable >= PURGE_STABLE_BELOW,
+  * whitelist включает записи, прошедшие последнюю проверку (available=1).
 
 Зоны stable при настройках по умолчанию (порог 0, мёртвый -1):
   stable = -1   — умерший: не импортируется в проверку (excluded=1 после purge)
@@ -38,21 +35,14 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
-import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable, Mapping, Sequence
+from typing import Iterable, Iterator, Mapping, Sequence
 
 from config.settings import get_settings
+from utils.identity import normalize_proxy_key
 from utils.tool import set_country_in_name
-
-# ROOT — папка пакета (код). Рабочие файлы (source/, logs/, config/)
-# лежат в корне репозитория: PROJECT_ROOT. Пути в конфиге — от него же.
-ROOT = Path(__file__).resolve().parents[1]
-PROJECT_ROOT = ROOT.parent
-
-STABLE_SUFFIX_RE = re.compile(r"-stable-(-?\d+)\s*$")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS servers (
@@ -67,27 +57,14 @@ CREATE TABLE IF NOT EXISTS servers (
     checks         INTEGER NOT NULL DEFAULT 0,
     fails          INTEGER NOT NULL DEFAULT 0,
     capabilities   TEXT NOT NULL DEFAULT '',
-    -- Метка ПРОХОДА, которая написала capabilities. Проход нумеруется по
-    -- своей первой записи профиля: первый чекер (reachability) эту метку
-    -- ставит и ЗАТИРАЕТ профиль целиком, остальные (api_service,
-    -- browser_service) видят ту же метку и ДОПИСЫВАЮТ к ней свои теги.
-    -- Так профиль каждого сервера описывает ОДИН прогон, а не копится
-    -- годами: раньше тег, полученный когда-то и никем не перепроверенный,
-    -- жил в базе вечно.
+    -- Метка прохода, обновившего профиль сервера.
     capabilities_pass TEXT NOT NULL DEFAULT '',
     excluded       INTEGER NOT NULL DEFAULT 0,
-    -- Замер скорости в МБ/с. Раньше измерение выбрасывалось и оставался
-    -- только тег вроде speed-slow, по которому нельзя отличить 0.4 МБ/с
-    -- от 0.9. Для отбора «лучших» нужна сама цифра.
+    -- Скорость в МБ/с.
     speed_mbps     REAL,
     speed_down     REAL,
     speed_up       REAL,
-    -- Задержка (TTFB, мс) до КАЖДОЙ цели проверки, JSON-объектом:
-    -- {"youtube": 200, "google": 100}. Раньше измерение выбрасывалось и
-    -- оставался только факт «цель достигнута» — тег. Без цифры нельзя
-    -- выбрать сервер, у которого ИМЕННО этот сервис отзывается быстрее
-    -- прочих: у двух серверов с тегом [youtube] задержки 200 и 3000 мс,
-    -- а по общему ping_ms этого не видно.
+    -- Задержка до каждой цели в мс, JSON вида {"youtube": 200}.
     service_pings  TEXT NOT NULL DEFAULT '',
     first_seen     TEXT NOT NULL,
     last_seen      TEXT NOT NULL,
@@ -174,7 +151,7 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def _now_shifted(*, hours: int = 0) -> str:
+def _now_shifted(*, hours: float = 0) -> str:
     """Метка времени со сдвигом — для сравнения «свежее ли» в SQL.
 
     Формат тот же, что у _now(), поэтому строковое сравнение в SQLite
@@ -184,6 +161,8 @@ def _now_shifted(*, hours: int = 0) -> str:
 
     return (datetime.now(timezone.utc)
             + timedelta(hours=hours)).isoformat(timespec="seconds")
+
+
 def _as_float(value):
     """Число из строки/словаря или None. Кривые значения молча игнорируются."""
     if value is None or isinstance(value, bool):
@@ -229,39 +208,6 @@ def _dump_service_pings(value) -> str:
     return json.dumps(clean, ensure_ascii=False, sort_keys=True)
 
 
-def load_service_pings(raw) -> dict[str, int]:
-    """Читает колонку service_pings обратно в {цель: мс}.
-
-    Битый JSON не роняет экспорт: непонятная строка просто означает «замеров
-    нет» — сервер уйдёт в резерв, а не в лучшие.
-    """
-    if not raw:
-        return {}
-    if isinstance(raw, dict):
-        return {str(k): int(v) for k, v in raw.items() if _as_float(v) is not None}
-    try:
-        data = json.loads(raw)
-    except (TypeError, ValueError):
-        return {}
-    if not isinstance(data, dict):
-        return {}
-    out: dict[str, int] = {}
-    for name, value in data.items():
-        ms = _as_float(value)
-        if ms is not None and ms >= 0:
-            out[str(name)] = int(round(ms))
-    return out
-
-
-
-def parse_stable_from_line(line: str) -> int:
-    """Достаёт stable из конца строки (после #). Если поля нет — по умолчанию 0."""
-    match = STABLE_SUFFIX_RE.search(line)
-    if match:
-        return int(match.group(1))
-    return 0
-
-
 def compute_next_state(
     prev_stable: int,
     *,
@@ -302,18 +248,7 @@ def _split_tags(value) -> list[str]:
 
 
 def _merge_tags(current: str, incoming: str) -> str:
-    """Склеивает списки тэгов через запятую, сохраняя порядок и убирая дубли.
-
-    Тэги из РАЗНЫХ чекеров дополняют друг друга: сервер может иметь и
-    [gemini-api], и [speed-fast]. Поэтому склейка ничего не вытесняет —
-    вытеснение целиком лежит на чекере, который пишет профиль сбросом
-    (см. CheckOutcome.capabilities_write).
-
-    Раньше здесь был список категорий replace, и сравнение по нему шло по
-    двум правилам (равенство имени и префикс с дефисом) только затем, чтобы
-    "gemini" не стирал чужую метку "gemini-api" от другого транспорта.
-    Списков больше нет — значит, и вытеснять нечем.
-    """
+    """Объединяет метки без повторов, сохраняя порядок."""
     old_tags = [t.strip() for t in current.split(",") if t.strip()]
     new_tags = [t.strip() for t in incoming.split(",") if t.strip()]
     merged: list[str] = []
@@ -324,28 +259,16 @@ def _merge_tags(current: str, incoming: str) -> str:
 
 
 class ServerStore:
-    """Обёртка над SQLite-базой серверов.
-
-    Короткие соединения на операцию + WAL-режим: базу безопасно читает Flask API,
-    пока main.py/urltest пишет результаты проверки.
-    """
+    """SQLite-хранилище с WAL и отдельным соединением на каждую операцию."""
 
     def __init__(self, db_path: str | Path):
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        with self._connect() as conn:
-            # WAL задаётся здесь, при создании магазина, и дальше просто
-            # сохраняется в файле базы — см. комментарий в _connect().
+        with self.connection() as conn:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(SCHEMA)
             self._ensure_ever_pinged_column(conn)
-            # Нормализация накопленных значений: обычный мёртвый сервер не
-            # бывает ниже «мёртвой» отметки (нижний порог - 1).
-            #
-            # Зона UNPARSABLE_STABLE (-999) — отдельная и НЕ трогается: там
-            # лежат строки, которые нечем проверять. Раньше этот UPDATE
-            # зажимал их до -1 на каждом открытии базы, и метка «это мусор»
-            # стиралась при первом же обращении к базе.
+            # Зона UNPARSABLE_STABLE хранит неразбираемые строки отдельно от мёртвых.
             dead = self._dead_stable()
             conn.execute(
                 "UPDATE servers SET stable = ? WHERE stable < ? AND stable > ?",
@@ -353,38 +276,25 @@ class ServerStore:
             )
         self._maybe_migrate_stable_zones()
         self._maybe_migrate_shield()
-        self._maybe_migrate_legacy()
+        # Альтернативная БД не должна импортировать рабочие списки установки.
+        if self.db_path.resolve() == Path(get_settings().paths.servers_db_file).resolve():
+            self._maybe_migrate_legacy()
         self._maybe_migrate_gemini_tags()
-        self._maybe_migrate_tags()
         self._ensure_tag_kind_column()
         self._ensure_tag_checked_at_column()
-        # Вердикты сервисов переехали в server_tags: переносим старые и
-        # удаляем service_bans.
+        self._maybe_migrate_tags()
         self._drop_service_bans()
 
     # ------------------------------------------------------------------ util
-    def _connect(self) -> sqlite3.Connection:
-        """Открывает соединение.
-
-        journal_mode=WAL выставляется ОДИН раз при создании магазина.
-        Это DDL: он пишет заголовок базы и берёт блокировку схемы. Выполнять
-        его на каждом открытии смысла нет, режим сохраняется в файле базы
-        сам. Измерено: PRAGMA занимал 0.43 мс из 0.75 мс открытия, при
-        4+ соединениях на батч это заметная накладная нагрузка.
-        """
-        conn = sqlite3.connect(self.db_path, timeout=15.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=5000")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        return conn
-
-    def _connect_managed(self) -> "contextlib.closing[sqlite3.Connection]":
-        """Соединение, которое коммитит И закрывается.
-
-        "with conn:" в sqlite3 только коммитит транзакцию и НЕ закрывает
-        соединение — оно живёт до сборки мусора.
-        """
-        return contextlib.closing(self._connect())
+    @contextlib.contextmanager
+    def connection(self) -> Iterator[sqlite3.Connection]:
+        """Одна операция хранилища или очереди с фиксацией, откатом и закрытием."""
+        with contextlib.closing(sqlite3.connect(self.db_path, timeout=5.0)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA synchronous=NORMAL")
+            # sqlite3.Connection.__exit__ завершает транзакцию, closing закрывает файл.
+            with conn:
+                yield conn
 
     @staticmethod
     def _dead_stable() -> int:
@@ -414,16 +324,9 @@ class ServerStore:
             if name not in cols:
                 conn.execute(f"ALTER TABLE servers ADD COLUMN {name} {decl}")
 
-    @staticmethod
-    def _key_of(line: str) -> str:
-        # Ленивый импорт: downloader импортирует этот модуль на верхнем уровне.
-        from script.downloader import normalize_proxy_key
-
-        return normalize_proxy_key(line)
-
     def load_stable_map(self) -> dict[str, int]:
         """Карта ключ -> stable для всех серверов (замена чтения whitelist/blacklist)."""
-        with self._connect() as conn:
+        with self.connection() as conn:
             rows = conn.execute("SELECT key, stable FROM servers").fetchall()
         return {row["key"]: (row["stable"] or 0) for row in rows}
 
@@ -434,11 +337,11 @@ class ServerStore:
         stable лежат в колонках базы, а не в самой строке. Читаются только
         запрошенные ключи, а не вся таблица.
         """
-        keys = list(dict.fromkeys(self._key_of(ln) for ln in lines if ln))
+        keys = list(dict.fromkeys(normalize_proxy_key(ln) for ln in lines if ln))
         if not keys:
             return {}
         out: dict[str, dict] = {}
-        with self._connect() as conn:
+        with self.connection() as conn:
             for i in range(0, len(keys), 500):
                 chunk = keys[i:i + 500]
                 placeholders = ",".join("?" * len(chunk))
@@ -470,7 +373,7 @@ class ServerStore:
         if not keys:
             return {}
         out: dict[str, int] = {}
-        with self._connect() as conn:
+        with self.connection() as conn:
             for i in range(0, len(keys), 500):
                 chunk = keys[i:i + 500]
                 placeholders = ",".join("?" * len(chunk))
@@ -487,7 +390,7 @@ class ServerStore:
         Позволяет пропустить дорогой скоростной тест, если страна уже
         определена в прошлых циклах (по имени или через speedtest).
         """
-        with self._connect() as conn:
+        with self.connection() as conn:
             rows = conn.execute(
                 "SELECT key, country FROM servers WHERE country != ''"
             ).fetchall()
@@ -500,7 +403,7 @@ class ServerStore:
         "openrouter,gemini,youtube". Пустой/отсутствующий профиль означает,
         что сервер ещё не профилирован (или не проходил reachability-проверку).
         """
-        with self._connect() as conn:
+        with self.connection() as conn:
             rows = conn.execute(
                 "SELECT key, capabilities FROM servers WHERE capabilities != ''"
             ).fetchall()
@@ -538,7 +441,7 @@ class ServerStore:
         mark = str(pass_mark or "").strip()
         if not mark:
             return 0
-        with self._connect() as conn:
+        with self.connection() as conn:
             if keys is None:
                 cur = conn.execute(
                     "UPDATE servers SET capabilities_pass = ? WHERE capabilities_pass <> ?",
@@ -589,23 +492,8 @@ class ServerStore:
         kind: str = "service",
         checked_at: str | None = None,
     ) -> None:
-        """Пишет теги сервера в server_tags.
-
-        reset=True — проход начинается заново: строки сервера удаляются,
-        дальше пишется только то, что пришло сейчас. Именно это заменяет
-        прежнюю «метку прохода»: текущий проход — то, что лежит в таблице.
-
-        reset=False — дописывание: теги других чекеров того же прохода
-        сохраняются, свои добавляются/обновляются.
-        """
+        """Сброс касается только недатированных меток выбранного вида."""
         if reset:
-            # Сбрасываем только свой вид и только теги ПРОХОДА.
-            #
-            # Вердикты сервисов (gemini-chat, gemini-api) живут по своему TTL
-            # и ставятся медленными транспортами; у них заполнен checked_at.
-            # Раньше сброс удалял ВСЕ сервисные теги ключа, и вердикт браузера
-            # стирался при первом же попадании сервера в батч — сервер снова
-            # оказывался «непроверенным», хотя проверялся час назад.
             conn.execute(
                 "DELETE FROM server_tags WHERE key = ? AND kind = ? AND checked_at = ''",
                 (key, kind),
@@ -638,20 +526,162 @@ class ServerStore:
                 VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(tag, key) DO UPDATE SET
                     ping_ms    = COALESCE(excluded.ping_ms, server_tags.ping_ms),
-                    passed     = excluded.passed,
-                    kind       = excluded.kind,
-                    -- Метку времени вердикта не затираем пустой: тег прохода
-                    -- не должен обнулять срок жизни вердикта сервиса.
-                    checked_at = CASE WHEN excluded.checked_at <> ''
-                                      THEN excluded.checked_at
-                                      ELSE server_tags.checked_at END
+                    -- Метка прохода не может изменить результат отдельной проверки.
+                    passed = CASE WHEN server_tags.checked_at != '' AND excluded.checked_at = ''
+                                  THEN server_tags.passed ELSE excluded.passed END,
+                    checked_at = COALESCE(NULLIF(excluded.checked_at, ''), server_tags.checked_at)
+                WHERE server_tags.kind = excluded.kind
                 """,
                 (tag, key, values.get("ping_ms"), values.get("passed", 0), kind, stamp),
             )
 
+    @classmethod
+    def verdict_ttl(cls, ttl_hours: float | None = None) -> float:
+        if ttl_hours is None:
+            ttl_hours = get_settings().setting("singbox.verdict_ttl_hours", cls.VERDICT_TTL_HOURS)
+        return float(ttl_hours or cls.VERDICT_TTL_HOURS)
+
+    @classmethod
+    def verdict_cutoff(cls, ttl_hours: float | None = None) -> str:
+        return _now_shifted(hours=-cls.verdict_ttl(ttl_hours))
+
+    @staticmethod
+    def _key_batches(keys: Iterable[str]) -> Iterator[list[str]]:
+        keys = list(dict.fromkeys(keys))
+        for start in range(0, len(keys), 500):
+            yield keys[start:start + 500]
+
+    def verdicts(self, tag: str, keys: Iterable[str] | None = None) -> dict[str, tuple[int, str]]:
+        """Выбирает только датированные результаты, включая просроченные."""
+        sql = ("SELECT key, passed, checked_at FROM server_tags "
+               "WHERE tag = ? AND kind = 'service' AND checked_at != ''")
+        out = {}
+        with self.connection() as conn:
+            if keys is None:
+                return {r[0]: (r[1], r[2]) for r in conn.execute(sql, (tag,))}
+            for batch in self._key_batches(keys):
+                marks = ",".join("?" for _ in batch)
+                rows = conn.execute(f"{sql} AND key IN ({marks})", [tag, *batch])
+                out.update((r[0], (r[1], r[2])) for r in rows)
+        return out
+
+    def lines_with_capability(self, tag: str, *, limit: int | None = None) -> list[str]:
+        """Подходящие для проверки строки с точным совпадением метки профиля."""
+        wanted = tag.strip().casefold()
+        if not wanted:
+            return []
+        floor = int(get_settings().core.purge_stable_below)
+        out = []
+        with self.connection() as conn:
+            rows = conn.execute(
+                "SELECT line, capabilities FROM servers "
+                "WHERE line != '' AND excluded = 0 AND stable >= ? AND capabilities != '' "
+                "ORDER BY stable DESC, key ASC", (floor,),
+            )
+            for line, caps in rows:
+                if wanted in {t.casefold() for t in _split_tags(caps)}:
+                    out.append(line)
+                    if limit and len(out) >= limit:
+                        break
+        return out
+
+    def strip_unverified(self, tag: str, *, aliases: Sequence[str] = (), dry_run: bool = False) -> dict:
+        """Снимает лишь неподтверждённую метку профиля, сохраняя историю вердиктов."""
+        wanted = {name.strip().casefold() for name in (tag, *aliases) if name.strip()}
+        verified = 0
+        updates = []
+        removals = []
+        with self.connection() as conn:
+            conn.execute("BEGIN" if dry_run else "BEGIN IMMEDIATE")
+            rows = conn.execute(
+                "SELECT s.key, s.capabilities, t.passed FROM servers s "
+                "LEFT JOIN server_tags t ON t.key = s.key AND t.tag = ? "
+                "AND t.kind = 'service' AND t.checked_at != '' WHERE s.capabilities != ''",
+                (tag,),
+            )
+            for key, caps, passed in rows:
+                names = _split_tags(caps)
+                matching = [name for name in names if name.casefold() in wanted]
+                if not matching:
+                    continue
+                if passed:
+                    verified += 1
+                    continue
+                remaining = [name for name in names if name.casefold() not in wanted]
+                updates.append((",".join(remaining), key))
+                removals.extend((key, name) for name in matching)
+            if updates and not dry_run:
+                conn.executemany("UPDATE servers SET capabilities = ? WHERE key = ?", updates)
+                conn.executemany(
+                    "DELETE FROM server_tags WHERE key = ? AND tag = ? "
+                    "AND kind = 'service' AND checked_at = ''", removals,
+                )
+        return {"total": verified + len(updates), "verified": verified,
+                "stripped": 0 if dry_run else len(updates), "kept": verified}
+
+    def clear_verdicts(self, tag: str) -> int:
+        """Забывает только датированные вердикты выбранной метки сервиса."""
+        with self.connection() as conn:
+            return conn.execute(
+                "DELETE FROM server_tags WHERE tag = ? AND kind = 'service' AND checked_at != ''",
+                (tag,),
+            ).rowcount
+
+    def geo_keys(self) -> set[str]:
+        with self.connection() as conn:
+            return {r[0] for r in conn.execute("SELECT DISTINCT key FROM server_tags WHERE kind = 'geo'")}
+
+    def active_tags(self, keys: Iterable[str]) -> dict[str, list[str]]:
+        """Успешные сервисные метки. Пустой список означает, что все отклонены или устарели."""
+        out: dict[str, list[str]] = {}
+        cutoff = self.verdict_cutoff()
+        with self.connection() as conn:
+            for batch in self._key_batches(keys):
+                marks = ",".join("?" for _ in batch)
+                rows = conn.execute(
+                    "SELECT key, tag, passed AND (checked_at = '' OR julianday(checked_at) >= julianday(?)) "
+                    f"FROM server_tags WHERE kind = 'service' AND key IN ({marks}) ORDER BY tag",
+                    [cutoff, *batch],
+                )
+                for key, tag, active in rows:
+                    tags = out.setdefault(key, [])
+                    if active:
+                        tags.append(tag)
+        return out
+
+    def capabilities_for_lines(self, lines: Iterable[str]) -> dict[str, str]:
+        pairs = {line: normalize_proxy_key(line) for line in lines if line.strip()}
+        tags = self.active_tags(pairs.values())
+        return {line: ",".join(tags.get(key, [])) for line, key in pairs.items()}
+
+    def lines_with_tags(self, tags, *, limit: int | None = None, only_available: bool = True,
+                        exclude_banned_service: str | None = None) -> list[str]:
+        names = [str(t).strip() for t in tags or () if str(t).strip()]
+        query = "SELECT s.line FROM servers s WHERE s.line != '' AND s.excluded = 0"
+        params: list = []
+        if names:
+            marks = ",".join("?" for _ in names)
+            query += (" AND EXISTS (SELECT 1 FROM server_tags t WHERE t.key = s.key "
+                      f"AND t.tag IN ({marks}) AND t.passed = 1 AND t.kind = 'service' "
+                      "AND (t.checked_at = '' OR julianday(t.checked_at) >= julianday(?)))")
+            params.extend([*names, self.verdict_cutoff()])
+        if only_available:
+            query += " AND s.available = 1"
+        if exclude_banned_service:
+            query += (" AND NOT EXISTS (SELECT 1 FROM server_tags t WHERE t.key = s.key "
+                      "AND t.tag = ? AND t.kind = 'service' AND t.passed = 0 "
+                      "AND julianday(t.checked_at) >= julianday(?))")
+            params.extend([exclude_banned_service, self.verdict_cutoff()])
+        query += " ORDER BY s.stable DESC, s.ping_ms IS NULL, s.ping_ms ASC, s.key ASC"
+        if limit:
+            query += " LIMIT ?"
+            params.append(int(limit))
+        with self.connection() as conn:
+            return [r[0] for r in conn.execute(query, params)]
+
     def tags_for_key(self, key: str) -> list[dict]:
         """Все теги одного сервера: [{tag, ping_ms, passed, kind, checked_at}]."""
-        with self._connect() as conn:
+        with self.connection() as conn:
             rows = conn.execute(
                 "SELECT tag, ping_ms, passed, kind, checked_at FROM server_tags "
                 "WHERE key = ? ORDER BY kind, tag",
@@ -691,13 +721,13 @@ class ServerStore:
             if offset:
                 query += " OFFSET ?"
                 params.append(int(offset))
-        with self._connect() as conn:
+        with self.connection() as conn:
             rows = conn.execute(query, params).fetchall()
         return [str(r["line"]) for r in rows]
 
     def _ensure_tag_checked_at_column(self) -> None:
         """Добавляет checked_at в старую server_tags."""
-        with self._connect() as conn:
+        with self.connection() as conn:
             cols = {row["name"] for row in conn.execute("PRAGMA table_info(server_tags)")}
             if "checked_at" not in cols:
                 conn.execute(
@@ -706,7 +736,7 @@ class ServerStore:
 
     def _ensure_tag_kind_column(self) -> None:
         """Добавляет колонку kind в старую server_tags (без неё база старая)."""
-        with self._connect() as conn:
+        with self.connection() as conn:
             cols = {row["name"] for row in conn.execute("PRAGMA table_info(server_tags)")}
             if "kind" not in cols:
                 conn.execute(
@@ -719,7 +749,7 @@ class ServerStore:
         Пока таблица пуста, а старые колонки — нет, раскладываем их по
         строкам. Повторный запуск ничего не делает: теги уже на месте.
         """
-        with self._connect() as conn:
+        with self.connection() as conn:
             if conn.execute("SELECT 1 FROM server_tags LIMIT 1").fetchone():
                 return
             rows = conn.execute(
@@ -738,7 +768,7 @@ class ServerStore:
     # ------------------------------------------------- справочник ASN
     def asn_known(self) -> dict[str, dict]:
         """Все известные ASN: {номер: {name, kind, source}}."""
-        with self._connect() as conn:
+        with self.connection() as conn:
             rows = conn.execute(
                 "SELECT asn, name, kind, source FROM asn_info"
             ).fetchall()
@@ -756,7 +786,7 @@ class ServerStore:
         key = str(asn or "").strip()
         if not key:
             return ""
-        with self._connect() as conn:
+        with self.connection() as conn:
             row = conn.execute(
                 "SELECT kind FROM asn_info WHERE asn = ?", (key,)
             ).fetchone()
@@ -768,7 +798,7 @@ class ServerStore:
         key = str(asn or "").strip()
         if not key:
             return
-        with self._connect() as conn:
+        with self.connection() as conn:
             conn.execute(
                 """
                 INSERT INTO asn_info (asn, name, kind, source, updated_at)
@@ -801,7 +831,7 @@ class ServerStore:
         ratio = min(0.99, max(0.5, float(ratio)))
         changed = 0
         now = _now()
-        with self._connect() as conn:
+        with self.connection() as conn:
             for row in rows:
                 asn = str(row.get("asn") or "").strip()
                 if not asn.isdigit():
@@ -872,7 +902,7 @@ class ServerStore:
             return 0
         now = _now()
         updated = 0
-        with self._connect() as conn:
+        with self.connection() as conn:
             for row in rows:
                 caps = str(row.get("capabilities") or "").strip()
                 cur = conn.execute(
@@ -894,7 +924,7 @@ class ServerStore:
 
     def get_capabilities(self, key: str) -> str:
         """Профиль достижимости одного сервера по ключу ('' если нет)."""
-        with self._connect() as conn:
+        with self.connection() as conn:
             row = conn.execute(
                 "SELECT capabilities FROM servers WHERE key = ?", (key,)
             ).fetchone()
@@ -919,12 +949,12 @@ class ServerStore:
         # затёрт при следующей проверке. Без штампа здесь мёртвая строка
         # навсегда сохраняла бы тег, которого больше не ставит ни один чекер.
         mark = str(pass_mark or "").strip()
-        with self._connect() as conn:
+        with self.connection() as conn:
             for raw in lines:
                 clean = str(raw).strip()
                 if not clean:
                     continue
-                key = self._key_of(clean)
+                key = normalize_proxy_key(clean)
                 if not key:
                     continue
                 exists = conn.execute(
@@ -960,22 +990,9 @@ class ServerStore:
     UNPARSABLE_STABLE = -999
 
     def blacklist_unparsable(self, lines: Iterable[str]) -> int:
-        """Отправляет неразбираемые строки в полноценный чс.
+        """Исключает неразбираемые строки и возвращает число уникальных ключей.
 
-        Строка, из которой ни один парсер не может собрать узел, не
-        проверяется вообще: она лишь занимает слот в батче проверки и засоряет
-        лог. Помечаем её excluded=1 и stable = UNPARSABLE_STABLE (-999) — тогда
-        она выпадает из пула проверки при любом пороге и не возвращается в
-        очередь.
-
-        Раньше здесь стоял PURGE_STABLE_BELOW - 1 (-1): строка формально
-        считалась «умершей», но оставалась в общей зоне мёртвых, и отличить
-        её от сервера, который просто перестал отвечать, было нельзя.
-
-        Существующие серверы не теряются: обновляется только флаг/зона,
-        строка (line) и страна остаются как были.
-
-        Возвращает количество уникальных ключей, переведённых в чс.
+        UNPARSABLE_STABLE отделяет ошибки формата от неудачных проверок.
         """
         now = _now()
         dead = self.UNPARSABLE_STABLE
@@ -984,13 +1001,13 @@ class ServerStore:
             clean = str(raw).strip()
             if not clean:
                 continue
-            key = self._key_of(clean)
+            key = normalize_proxy_key(clean)
             if not key:
                 continue
             unique.setdefault(key, clean)
         if not unique:
             return 0
-        with self._connect() as conn:
+        with self.connection() as conn:
             conn.executemany(
                 "INSERT OR IGNORE INTO servers"
                 " (key, line, stable, ever_pinged, excluded, available,"
@@ -1013,7 +1030,7 @@ class ServerStore:
         каждую и снова отправлять в чс. Список ключей позволяет отбросить
         их ДО разбора.
         """
-        with self._connect() as conn:
+        with self.connection() as conn:
             rows = conn.execute(
                 "SELECT key FROM servers WHERE excluded = 1 OR stable <= ?",
                 (self.UNPARSABLE_STABLE,),
@@ -1037,7 +1054,7 @@ class ServerStore:
         if not rows:
             return
         now = _now()
-        with self._connect() as conn:
+        with self.connection() as conn:
             keys = list({row["key"] for row in rows})
             prev: dict[str, int] = {}
             for i in range(0, len(keys), 500):
@@ -1076,37 +1093,16 @@ class ServerStore:
             conn.executemany(UPSERT_RESULT_SQL, params)
 
     def record_enrichment(self, rows: Sequence[dict]) -> int:
-        """Обновляет ТОЛЬКО обогащение: страна и профиль достижимости.
+        """Обновляет метки и замеры без повторного изменения stable и available.
 
-        Отдельный метод нужен потому, что страна и reachability считаются
-        отдельным проходом уже ПОСЛЕ того, как сервер признан живым. Если
-        слать их через record_results, stable пересчитался бы второй раз за
-        тот же цикл проверки и сервер получал бы и за живого, и за мёртвого
-        два изменения подряд.
-
-        Пустые значения не затирают уже известные.
-
-        Профиль тегов пишется ПО ПРОХОДАМ (row["pass"]):
-
-          * первый писатель прохода (reachability или, если его нет, первый
-            ответивший чекер) идёт со write="reset" — он ЗАТИРАЕТ колонку
-            целиком и записывает свой профиль. До него в этом проходе
-            профиль не писал никто, поэтому затирать нечего;
-          * остальные (api_service, browser_service, speed) идут с
-            write="join" и дописывают свои теги к тому, что уже лежит.
-
-        Побочный эффект важен и желанен: строка, которую в этом проходе не
-        перепроверил никто, сохраняет метку ПРОШЛОГО прохода и на следующем
-        сбрасывается первым же ответившим. Так тег, снятый у всех серверов,
-        исчезает, а не висит мусором.
-
-        Возвращает количество обновлённых серверов.
+        Непустой pass заменяет профиль прохода, остальные записи дополняют его.
+        Геометки и датированные вердикты сохраняются при смене прохода.
         """
         if not rows:
             return 0
         updated = 0
         now = _now()
-        with self._connect() as conn:
+        with self.connection() as conn:
             for row in rows:
                 country = row.get("country") or ""
                 capabilities = row.get("capabilities") or ""
@@ -1122,9 +1118,8 @@ class ServerStore:
                 pass_mark = str(row.get("pass") or "").strip()
                 reset = bool(pass_mark)
                 names = _split_tags(capabilities)
-                # Сброс — тоже запись профиля, поэтому строка не пустая даже
-                # когда у чекера нет ни одной метки.
-                if (not country and not names and not reset
+                geo = _split_tags(row.get("geo_tags") or "")
+                if (not country and not names and not geo and not reset
                         and not any(s is not None for s in speed) and not pings):
                     continue
                 if reset:
@@ -1172,9 +1167,6 @@ class ServerStore:
                     pings=self._parse_pings(row.get("service_pings") or ""),
                     reset=reset,
                 )
-                # Теги-описания (ISP, город, dc/res). Прохода не знают и не
-                # сбрасываются: провайдер сервера не меняется от проверки.
-                geo = _split_tags(row.get("geo_tags") or "")
                 if geo:
                     self._write_tags(
                         conn, row["key"], passed=geo, reset=False, kind="geo",
@@ -1191,7 +1183,7 @@ class ServerStore:
         не попадают и больше не импортируются из базы. Лучшие (высокий stable,
         низкий пинг) — первыми.
         """
-        with self._connect() as conn:
+        with self.connection() as conn:
             return conn.execute(
                 """
                 SELECT key, line, stable, ping_ms, available FROM servers
@@ -1201,20 +1193,8 @@ class ServerStore:
                 (int(get_settings().core.purge_stable_below),),
             ).fetchall()
 
-    # ------------------------------- вердикты сервисов: ТЕГИ, не отдельная таблица
-    #
-    # Раньше вердикты жили в service_bans с ключом (exit_ip, service). Ключ
-    # оказался фиктивным: браузер выходной IP не узнавал и подставлял вместо
-    # него обрезанный ключ строки, поэтому «бан по IP» не работал, а PK
-    # (exit_ip, service) склеивал разные строки с общим префиксом.
-    #
-    # Теперь вердикт — это обычный тег в server_tags, ровно как gemini-api:
-    #   tag='gemini-chat', key=normalize_proxy_key(line), passed=1 -> работает
-    #   tag='gemini-chat', key=..., passed=0 -> проверено, не работает
-    #   строки нет -> не проверяли
-    # Ключ — хэш конкретного конфига, поэтому вердикт строго персональный.
-    # Отдельной таблицы больше нет: она удаляется при миграции.
-
+    # Метка сервиса и ключ сервера образуют ключ вердикта.
+    # Пустая дата означает метку текущего прохода без отдельного вердикта.
     #: Сколько часов живёт вердикт сервиса, прежде чем его перепроверят.
     VERDICT_TTL_HOURS = 6.0
 
@@ -1222,20 +1202,13 @@ class ServerStore:
     _OLD_SERVICE_TAG = {"gemini": "gemini-api"}
 
     def _drop_service_bans(self) -> None:
-        """Переносит старые вердикты в server_tags и удаляет таблицу.
-
-        Переносим, а не выбрасываем: в service_bans лежали сотни вердиктов
-        API-проверки, и терять их незачем. Ключ там proxy_key — это ровно
-        normalize_proxy_key, тот же хэш конфига, что и в server_tags.
-        Годным был и last_checked, поэтому TTL после переезда соблюдается.
-        """
-        with self._connect() as conn:
+        """Переносит прежние вердикты без перезаписи более свежих данных."""
+        with self.connection() as conn:
             exists = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='service_bans'"
             ).fetchone()
             if not exists:
                 return
-            moved = 0
             for r in conn.execute(
                 "SELECT service, proxy_key, ban, verdict, last_checked "
                 "FROM service_bans WHERE proxy_key != ''"
@@ -1256,26 +1229,20 @@ class ServerStore:
                     ON CONFLICT(tag, key) DO UPDATE SET
                         passed = excluded.passed,
                         checked_at = excluded.checked_at
+                    WHERE server_tags.kind = 'service' AND (server_tags.checked_at = ''
+                          OR julianday(server_tags.checked_at) < julianday(excluded.checked_at))
                     """,
                     (tag, key, passed, str(r["last_checked"] or _now())),
                 )
-                moved += 1
             conn.execute("DROP TABLE IF EXISTS service_bans")
-            if moved:
-                _LOGGER_MIGRATED = moved  # для отладки, в лог не лезем из стора
 
-    def record_service_bans(self, rows) -> int:
-        """Пишет вердикты сервисов ТЕГАМИ в server_tags.
-
-        Имя сохранено ради совместимости: так зовёт API-транспорт
-        (script/service_check.py). rows: [{service, ban, proxy_key, verdict}].
-        Вместо service_bans пишем tag=service, passed=0 при ban=1 и 1 иначе.
-        """
+    def record_verdicts(self, rows) -> int:
+        """Пишет подтверждённые вердикты по метке сервиса и ключу сервера."""
         if not rows:
             return 0
         now = _now()
         written = 0
-        with self._connect() as conn:
+        with self.connection() as conn:
             for r in rows:
                 tag = str(r.get("service") or "").strip()
                 key = str(r.get("proxy_key") or "").strip()
@@ -1284,46 +1251,37 @@ class ServerStore:
                     continue
                 # unknown/unstable — не вердикт: сервер не доказал ни то, ни
                 # другое. Такую строку не пишем, чтобы её проверили снова.
-                if verdict in ("unknown", "unstable", ""):
+                if verdict not in ("ok", "ban", "blocked"):
                     continue
                 passed = 0 if (int(r.get("ban") or 0) or verdict in ("ban", "blocked")) else 1
-                conn.execute(
+                cur = conn.execute(
                     """
                     INSERT INTO server_tags (tag, key, ping_ms, passed, kind, checked_at)
                     VALUES (?, ?, NULL, ?, 'service', ?)
                     ON CONFLICT(tag, key) DO UPDATE SET
                         passed = excluded.passed,
                         checked_at = excluded.checked_at
+                    WHERE server_tags.kind = 'service'
                     """,
                     (tag, key, passed, now),
                 )
-                written += 1
+                written += cur.rowcount
         return written
 
-    def banned_ips(self, service: str, *, ttl_hours=None) -> set:
-        """Оставлено ради совместимости: банов по IP больше нет.
-
-        Вердикт привязан к хэшу конфига, а не к адресу — один и тот же IP с
-        разными параметрами это разные конфиги.
-        """
-        return set()
-
-    def banned_proxy_keys(self, tag: str, *, ttl_hours=None) -> set:
-        """Ключи конфигов с ДЕЙСТВУЮЩИМ отказом сервиса (не старше TTL)."""
-        if ttl_hours is None:
-            ttl_hours = self.VERDICT_TTL_HOURS
-        query = ("SELECT key FROM server_tags WHERE tag = ? AND passed = 0 "
-                 "AND checked_at != ''")
-        params: list = [str(tag)]
-        if ttl_hours > 0:
-            query += " AND checked_at >= ?"
-            params.append(_now_shifted(hours=-ttl_hours))
-        with self._connect() as conn:
-            return {row["key"] for row in conn.execute(query, params)}
+    def banned_proxy_keys(self, tag: str, *, ttl_hours=None) -> set[str]:
+        """Ключи с подтверждённым отказом до истечения срока действия."""
+        cutoff = self.verdict_cutoff(ttl_hours)
+        with self.connection() as conn:
+            rows = conn.execute(
+                "SELECT key FROM server_tags WHERE tag = ? AND kind = 'service' "
+                "AND passed = 0 AND julianday(checked_at) >= julianday(?)",
+                (tag, cutoff),
+            )
+            return {row["key"] for row in rows}
 
     def service_report(self) -> dict:
         """Сводка по сервисным меткам: сколько ok и отказов."""
-        with self._connect() as conn:
+        with self.connection() as conn:
             out = {}
             for row in conn.execute(
                 """
@@ -1339,7 +1297,7 @@ class ServerStore:
 
     def service_working_rows(self, tag: str) -> list:
         """Строки серверов, УСПЕШНО прошедших сервис (passed=1)."""
-        with self._connect() as conn:
+        with self.connection() as conn:
             return conn.execute(
                 """
                 SELECT s.key, s.line, s.ping_ms, s.available, s.stable,
@@ -1351,10 +1309,6 @@ class ServerStore:
                 """,
                 (tag,),
             ).fetchall()
-
-    def service_working_lines(self, service: str) -> list:
-        """Строки подписки серверов, работающих на сервис (для конфига)."""
-        return [row["line"] for row in self.service_working_rows(service)]
 
     def export_lines(
         self,
@@ -1390,7 +1344,7 @@ class ServerStore:
             "SELECT line, stable, ping_ms, capabilities FROM servers",
             "SELECT line, stable, ping_ms, capabilities, country FROM servers",
         )
-        with self._connect() as conn:
+        with self.connection() as conn:
             rows = conn.execute(query, params).fetchall()
         return [
             set_country_in_name(row["line"], row["country"] or "")
@@ -1409,13 +1363,6 @@ class ServerStore:
 
         Global сворачивает теги ТОЛЬКО СВОЕЙ ГРУППЫ (цели generate_204:
         gstatic, yandex, cloudflare) и НЕ трогает остальные.
-
-        Раньше при наличии Global возвращался РОВНО один тэг, и всё прочее
-        терялось: на боевом whitelist строки выходили как [Global] в одиночку,
-        хотя в базе у них были openrouter, openai, youtube, speed-slow.
-        Клиент по такой строке не мог выбрать сервер ни по одному из этих
-        признаков. Правка уже терялась один раз при восстановлении файла из
-        репозитория — поэтому здесь она с подробным объяснением.
         """
         if not caps:
             return ""
@@ -1486,49 +1433,25 @@ class ServerStore:
         if limit:
             query += " LIMIT ?"
             params.append(int(limit))
-        with self._connect() as conn:
+        with self.connection() as conn:
             rows = conn.execute(query, params).fetchall()
-        if server_filter is not None:
-            rows = [
-                r for r in rows
-                if server_filter.matches({
-                    "line": r["line"],
-                    "stable": r["stable"],
-                    "ping_ms": r["ping_ms"],
-                    "capabilities": r["capabilities"] or "",
-                    "country": r["country"] or "",
-                    "protocol": "",
-                })
-            ]
-        # Теги серверов читаются из server_tags ОДНИМ запросом. Метки
-        # «best»/«reserve» больше не ставятся: уровень сервера в группе
-        # задаётся не тегом, а сортировкой по задержке до цели
-        # (см. select_by_tag: лучшие — первые N, резерв — следующие M).
-        tags_by_key: dict[str, list[str]] = {}
-        # Вердикты сервисов (checked_at != '') годятся только пока свежие:
-        # у них свой TTL, и просроченный вердикт не должен попадать в имя.
-        # Теги прохода (checked_at = '') живут до следующего сброса.
-        try:
-            ttl = float(get_settings().setting("singbox.verdict_ttl_hours", 0) or 0)
-        except Exception:  # noqa: BLE001
-            ttl = 0.0
-        cutoff = _now_shifted(hours=-(ttl or self.VERDICT_TTL_HOURS))
-        with self._connect() as conn:
-            for trow in conn.execute(
-                "SELECT key, tag FROM server_tags "
-                "WHERE passed = 1 AND kind = 'service' "
-                "AND (checked_at = '' OR checked_at >= ?) ORDER BY tag",
-                (cutoff,),
-            ):
-                tags_by_key.setdefault(trow["key"], []).append(trow["tag"])
-
+        # Фильтр и суффикс должны видеть один и тот же набор актуальных меток.
+        tags_by_key = self.active_tags(row["key"] for row in rows)
         out = []
         for row in rows:
-            # Флаг страны — источник истины в колонке country: страна
-            # определяется ПОСЛЕ записи строки в базу, так что в самой строке
-            # её может не быть, и фильтр по странам такую строку не находит.
+            tags = tags_by_key.get(row["key"])
+            if tags is None:
+                tags = _split_tags(row["capabilities"])
+            if server_filter is not None and not server_filter.matches({
+                "line": row["line"],
+                "stable": row["stable"],
+                "ping_ms": row["ping_ms"],
+                "capabilities": ",".join(tags),
+                "country": row["country"] or "",
+                "protocol": "",
+            }):
+                continue
             base = set_country_in_name(row["line"], row["country"] or "")
-            tags = tags_by_key.get(row["key"]) or _split_tags(row["capabilities"] or "")
             if tags:
                 suffix = self._capability_tags(",".join(tags), global_tag)
                 if suffix and f"[{global_tag}]" not in base:
@@ -1617,7 +1540,7 @@ class ServerStore:
         """
         if below is None:
             below = int(get_settings().core.purge_stable_below)
-        with self._connect() as conn:
+        with self.connection() as conn:
             if hard:
                 cur = conn.execute("DELETE FROM servers WHERE stable < ?", (below,))
             else:
@@ -1633,7 +1556,7 @@ class ServerStore:
         Пинговавшийся когда-либо сервер (ever_pinged=1) получает полный щит
         SHIELD_CYCLES, новый — NEW_SERVER_STABLE.
         """
-        with self._connect() as conn:
+        with self.connection() as conn:
             cur = conn.execute(
                 """
                 UPDATE servers SET
@@ -1647,7 +1570,7 @@ class ServerStore:
 
     def stats(self) -> dict:
         alive_min = int(get_settings().core.purge_stable_below)
-        with self._connect() as conn:
+        with self.connection() as conn:
             total, active, excluded = conn.execute(
                 "SELECT COUNT(*), SUM(excluded = 0), SUM(excluded = 1) FROM servers"
             ).fetchone()
@@ -1689,22 +1612,13 @@ class ServerStore:
         }
 
     # --------------------------------------------------------- миграции/legacy
-    LEGACY_WHITELIST = PROJECT_ROOT / "source" / "whitelist.txt"
-    LEGACY_BLACKLIST = PROJECT_ROOT / "source" / "blacklist.txt"
 
     def _maybe_migrate_stable_zones(self) -> None:
-        """Однократный возврат «старых» исключённых серверов в ротацию.
-
-        Старые политики исключали сервер уже после первого провала (stable < 0)
-        или по серии неудач (временный чс). Теперь из проверки исключаются
-        только серверы ниже нижнего порога (stable < PURGE_STABLE_BELOW), поэтому
-        старые excluded-записи со stable >= порога возвращаются в пул один раз.
-        Маркер рядом с базой защищает от повторного запуска.
-        """
+        """Однократно возвращает в ротацию исключённые записи с допустимым stable."""
         marker = self.db_path.with_suffix(".tempban-migrated.json")
         if marker.exists():
             return
-        with self._connect() as conn:
+        with self.connection() as conn:
             revived = conn.execute(
                 "UPDATE servers SET excluded = 0 "
                 "WHERE excluded = 1 AND stable >= ?",
@@ -1726,7 +1640,7 @@ class ServerStore:
         marker = self.db_path.with_suffix(".shield-migrated.json")
         if marker.exists():
             return
-        with self._connect() as conn:
+        with self.connection() as conn:
             marked = conn.execute(
                 "UPDATE servers SET ever_pinged = 1 "
                 "WHERE ever_pinged = 0 AND (available = 1 OR stable > 0)"
@@ -1754,7 +1668,7 @@ class ServerStore:
         префикс "gemini api", и замена по вхождению стёрла бы чужую метку.
         """
         renames = {"gemini api": "gemini-api", "gemini chat": "gemini-chat"}
-        with self._connect() as conn:
+        with self.connection() as conn:
             rows = conn.execute(
                 "SELECT key, capabilities FROM servers WHERE capabilities LIKE '%gemini%'"
             ).fetchall()
@@ -1770,12 +1684,14 @@ class ServerStore:
 
     def _maybe_migrate_legacy(self) -> None:
         """Однократный импорт старых whitelist.txt/blacklist.txt в пустую базу."""
-        with self._connect() as conn:
+        with self.connection() as conn:
             count = conn.execute("SELECT COUNT(*) FROM servers").fetchone()[0]
         if count:
             return
-        wl = Path(self.LEGACY_WHITELIST)
-        bl = Path(self.LEGACY_BLACKLIST)
+        from config.config import USER_ROOT
+
+        wl = USER_ROOT / "source" / "whitelist.txt"
+        bl = USER_ROOT / "source" / "blacklist.txt"
         if not wl.exists() and not bl.exists():
             return
         imported_wl = self._import_legacy_file(wl, excluded=False)
@@ -1799,12 +1715,12 @@ class ServerStore:
         stable = self._dead_stable() if excluded else int(get_settings().core.shield_cycles)
         ever_pinged = 0 if excluded else 1
         available = 0 if excluded else 1
-        with self._connect() as conn:
+        with self.connection() as conn:
             for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
                 clean = raw.strip()
                 if not clean:
                     continue
-                key = self._key_of(clean)
+                key = normalize_proxy_key(clean)
                 if not key:
                     continue
                 cur = conn.execute(

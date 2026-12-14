@@ -1,128 +1,99 @@
-"""Кэш вердиктов сервиса — ТЕГИ в server_tags, без отдельной таблицы.
-
-Раньше вердикты жили в service_bans с ключом (exit_ip, service). Ключ был
-фиктивным: браузер выходной IP не узнавал и подставлял обрезанный ключ
-строки, поэтому «бан по IP» не работал, а PK склеивал разные конфиги с
-общим префиксом.
-
-Теперь вердикт — обычный тег, как gemini-api:
-
-    tag=<метка сервиса>, key=normalize_proxy_key(line)
-    passed=1   -> проверено, работает
-    passed=0   -> проверено, не работает
-    строки нет -> не проверяли
-
-Ключ — хэш конкретного конфига, поэтому вердикт строго персональный: две
-строки с разными параметрами это два разных вердикта, даже если адрес один.
-"""
+"""Датированные сервисные вердикты в server_tags. Ключи совпадают с ключами очереди."""
 
 from __future__ import annotations
 
-import time
 from datetime import datetime, timezone
+from typing import Iterable
+
+from config.settings import get_settings
+from script.server_store import ServerStore
+from utils.identity import normalize_proxy_key
+
+
+def browser_tag(service: str) -> str:
+    """Переопределённая метка относится только к настроенному сервису."""
+    settings = get_settings()
+    prefix = "singbox.checkers.browser_service."
+    if service == settings.setting(prefix + "service", "gemini"):
+        return str(settings.setting(prefix + "tag", "") or service).strip() or service
+    return service
 
 
 class DbVerdictCache:
-    """Вердикты сервиса поверх server_tags. Интерфейс прежний.
-
-    Один класс на ОБА транспорта: браузерный и API-шный. Различаются они
-    МЕТКОЙ (gemini-chat / gemini-api), поэтому смешивать вердикты больше
-    нечему — у каждого своя строка в таблице.
-    """
-
-    #: Вердикты, которые означают «сервис отказал» -> passed=0.
-    BAN_VERDICTS = ("blocked", "ban")
+    """Кэш одной метки. Каждая выборка видит изменения других процессов."""
 
     def __init__(self, tag: str, *, store=None, ttl_hours: float | None = None) -> None:
-        from config.settings import get_settings
-        from script.server_store import ServerStore
-
-        self.tag = str(tag)
-        #: Имя сервиса для отчётов — совпадает с меткой.
+        self.tag = str(tag).strip()
         self.service = self.tag
-        self._store = store or ServerStore(get_settings().paths.servers_db_file)
-        if ttl_hours is None:
-            try:
-                ttl_hours = float(
-                    get_settings().setting("singbox.verdict_ttl_hours", 0) or 0
-                )
-            except Exception:  # noqa: BLE001 — без настройки берём значение модуля
-                ttl_hours = 0.0
-        self.ttl_hours = float(ttl_hours or ServerStore.VERDICT_TTL_HOURS)
+        self._store = store if store is not None else ServerStore(get_settings().paths.servers_db_file)
+        self.ttl_hours = ServerStore.verdict_ttl(ttl_hours)
 
-    # ------------------------------------------------------------------ чтение
-    def _rows(self) -> dict:
-        """{proxy_key: (passed, checked_at)} по этой метке."""
-        with self._store._connect() as conn:  # noqa: SLF001 — свой же класс
-            out = {}
-            for r in conn.execute(
-                "SELECT key, passed, checked_at FROM server_tags WHERE tag = ?",
-                (self.tag,),
-            ):
-                out[str(r["key"])] = (int(r["passed"] or 0), str(r["checked_at"] or ""))
-            return out
-
-    def _age_hours(self, stamp: str) -> float | None:
-        try:
-            ts = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
-            if ts.tzinfo is None:
-                ts = ts.replace(tzinfo=timezone.utc)
-            return (time.time() - ts.timestamp()) / 3600.0
-        except Exception:  # noqa: BLE001 — кривая метка = устаревший вердикт
-            return None
-
-    def get(self, line: str) -> dict | None:
-        """Свежий вердикт для строки прокси или None."""
-        entry = self._rows().get(self.key_for(line))
-        if not entry:
-            return None
-        passed, stamp = entry
-        age = self._age_hours(stamp)
-        if age is None or age > self.ttl_hours:
-            return None
-        return {
-            "verdict": "ok" if passed else "blocked",
-            "reason": "",
-            "age_hours": round(age, 1),
-        }
-
-    def known_keys(self) -> set:
-        """Ключи, про которые есть ЛЮБАЯ запись (в том числе устаревшая)."""
-        return set(self._rows())
-
-    def known_ok(self) -> set:
-        """Ключи, подтверждённые как рабочие (passed=1, любой давности)."""
-        return {k for k, (passed, _stamp) in self._rows().items() if passed}
-
-    def has_any(self, line: str) -> bool:
-        return self.key_for(line) in self._rows()
-
-    # ------------------------------------------------------------------ запись
-    def put(self, line: str, result: dict) -> None:
-        """Запоминает вердикт тегом. unknown/unstable не пишем вовсе."""
-        verdict = str(result.get("verdict") or "").strip().lower()
-        if verdict != "ok" and verdict not in self.BAN_VERDICTS:
-            # unknown/unstable: сервер не доказал ни то, ни другое — пусть
-            # его проверят ещё раз, а не считают забаненным.
-            return
-        passed = 0 if verdict in self.BAN_VERDICTS else 1
-        self._store.record_service_bans([{
-            "service": self.tag,
-            "proxy_key": self.key_for(line),
-            "ban": 0 if passed else 1,
-            "verdict": verdict,
-        }])
-
-    # ------------------------------------------------------------------ прочее
     @staticmethod
     def key_for(line: str) -> str:
-        """Ключ прокси без учёта имени и тэга — хэш конкретного конфига."""
-        from script.downloader import normalize_proxy_key
-
         return normalize_proxy_key(line) or str(line).strip()
 
+    def get_many(self, lines: Iterable[str]) -> dict[str, dict]:
+        """Возвращает только действующие вердикты по исходным строкам."""
+        fresh, _ = self.lookup_many(lines)
+        return fresh
+
+    def lookup_many(self, lines: Iterable[str]) -> tuple[dict[str, dict], dict[str, str]]:
+        """Свежие вердикты и даты последних проверок для планирования повторов."""
+        keys = {line: self.key_for(line) for line in lines}
+        if not keys:
+            return {}, {}
+        rows = self._store.verdicts(self.tag, keys.values())
+        history = {}
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        out = {}
+        for line, key in keys.items():
+            if key not in rows:
+                continue
+            passed, stamp = rows[key]
+            history[line] = stamp
+            try:
+                checked = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+            except (ValueError, TypeError):
+                continue
+            if checked.tzinfo is None:
+                checked = checked.replace(tzinfo=timezone.utc)
+            age = (now - checked).total_seconds() / 3600
+            if age <= self.ttl_hours:
+                out[line] = {
+                    "verdict": "ok" if passed else "blocked",
+                    "reason": "",
+                    "age_hours": round(age, 1),
+                }
+        return out, history
+
+    def get(self, line: str) -> dict | None:
+        return self.get_many([line]).get(line)
+
+    def known_keys(self) -> set[str]:
+        """Включает просроченные вердикты для сортировки повторных проверок."""
+        return set(self._store.verdicts(self.tag))
+
+    def known_ok(self) -> set[str]:
+        """Успешные вердикты любой давности."""
+        return {k for k, (passed, _) in self._store.verdicts(self.tag).items() if passed}
+
+    def has_any(self, line: str) -> bool:
+        return bool(self._store.verdicts(self.tag, [self.key_for(line)]))
+
+    def put_many(self, results: Iterable[tuple[str, dict]]) -> int:
+        rows = [
+            {"service": self.tag, "proxy_key": self.key_for(line), "verdict": result.get("verdict")}
+            for line, result in results
+        ]
+        return self._store.record_verdicts(rows)
+
+    def put(self, line: str, result: dict) -> None:
+        self.put_many([(line, result)])
+
+    def clear(self) -> int:
+        return self._store.clear_verdicts(self.tag)
+
     def stats(self) -> dict:
-        verdicts = {"ok": 0, "blocked": 0}
-        for passed, _stamp in self._rows().values():
-            verdicts["ok" if passed else "blocked"] += 1
-        return {"entries": len(self._rows()), "verdicts": verdicts}
+        rows = self._store.verdicts(self.tag)
+        ok = sum(passed for passed, _ in rows.values())
+        return {"entries": len(rows), "verdicts": {"ok": ok, "blocked": len(rows) - ok}}

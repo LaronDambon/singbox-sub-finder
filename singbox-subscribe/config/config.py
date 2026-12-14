@@ -1,108 +1,17 @@
-"""Ядро конфигурации: схема, слои, значения и запись YAML.
-
-ЗАЧЕМ ЭТОТ МОДУЛЬ
------------------
-Настройки проекта лежали в двух местах: .env (плоские ИМЯ=значение) и
-config/settings.py (код, который эти имена знал). Читать такое можно,
-а РЕДАКТИРОВАТЬ — нет: у настройки нет ни описания, ни единицы измерения,
-ни допустимого диапазона, ни признака «это секрет». Строка вида
-REACHABILITY_MAX_PING_MS=500 ничего не говорит о том, что это порог
-задержки до цели и что он измеряется в миллисекундах.
-
-Как устроено теперь. Есть ОДНА схема — таблица _SCHEMA ниже, — и из неё
-выводится всё остальное:
-
-  * разбор config.yaml (обычный конфиг, коммитится);
-  * разбор .env (секреты и устаревшие имена, читается как есть);
-  * значения по умолчанию, типы и приведение значений;
-  * файл, который пишет `python -m pipeline config init` — с комментариями,
-    группами и документацией прямо над каждой настройкой.
-
-У каждой настройки в схеме есть:
-
-    группа   — куда её положить в YAML; это и есть «разделение по файлам
-               на инструменты»: group="singbox.checkers.reachability";
-    ключ     — имя последнего уровня (urls, max_ping_ms, concurrency);
-    тип      — str/int/float/bool/list/table/path/level, приводится на чтении;
-    default  — значение по умолчанию;
-    описания — «что это», «единица измерения», «допустимые значения»;
-    secret   — True, если значение НЕЛЬЗЯ печатать (ключи, токены).
-
-ГРУППЫ — ЭТО ПУТЬ В YAML
-------------------------
-Группа singbox.checkers.reachability превращается в
-
-    singbox:
-      checkers:
-        reachability:
-          urls: [...]
-          max_ping_ms: 500
-
-Приложение читает значение по короткому пути (reachability.max_ping_ms)
-или по полному (singbox.checkers.reachability.max_ping_ms). Работает и
-точкой, и подпиской:
-
-    settings.reachability.max_ping_ms
-    settings["reachability.max_ping_ms"]
-
-СЕКРЕТЫ ЖИВУТ В .env
---------------------
-Ключи и токены (GH_DEPLOY_TOKEN, GH_READ_TOKEN, GEMINI_API_KEY,
-OPENROUTER_API_KEY) остаются в .env, как и были: этот файл в .gitignore,
-и он единственное место, где лежат секреты. В config.yaml их нет и быть
-не должно — конфиг коммитится.
-
-В схеме у таких настроек стоит secret=True, и это НЕ способ хранения, а
-страховка от утечки: значение вырезается из as_dict() и заменяется на ***
-в describe(). Объект настроек печатают целиком при отладке, и токен не
-должен уехать в лог только потому, что кто-то вывел конфиг.
-
-ПРИОРИТЕТ СЛОЁВ (сверху вниз)
------------------------------
-    1. явные перекрытия из кода (аргументы CLI, тесты);
-    2. переменные системного окружения (иначе значение не подменить в CI);
-    3. .env (секреты и значения, оставшиеся от прежней установки);
-    4. config.yaml;
-    5. значение по умолчанию из схемы.
-
-ИСКЛЮЧЕНИЕ ДЛЯ СЕКРЕТОВ: .env для них сильнее config.yaml. Секретов в
-config.yaml нет, поэтому спорить им не о чем, но правило важное — если
-секрет когда-нибудь попадёт в конфиг по ошибке, .env всё равно победит.
-
-Неизвестный ключ в YAML — предупреждение, а не падение: конфиг правят
-руками, и опечатка не должна ронять службу.
-"""
+"""Схема YAML, проверка типов и загрузка конфигурации процесса."""
 
 from __future__ import annotations
 
 import os
-import re
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 import yaml
+from dotenv import dotenv_values
 
-# ============================================================================
-# ПУТИ
-# ============================================================================
-
-ROOT = Path(__file__).resolve().parent.parent          # …/singbox-subscribe
-PROJECT_ROOT = ROOT.parent                             # корень репозитория
-
-#: Основной конфиг: то, что можно править и коммитить.
-CONFIG_FILE = PROJECT_ROOT / "config.yaml"
-#: Секреты (ключи, токены) живут ТОЛЬКО здесь: файл в .gitignore.
-ENV_FILE = PROJECT_ROOT / ".env"
-
-#: Значения, которыми может быть обёрнуто значение в .env.
-_QUOTES = '"', "'"
-
-
-# ============================================================================
-# ПРИВЕДЕНИЕ ТИПОВ
-# ============================================================================
+from config.layout import CONFIG_FILE, ENV_FILE, PROJECT_ROOT, ROOT, USER_ROOT
 
 _TRUE = {"1", "true", "yes", "on", "да", "вкл"}
 _FALSE = {"0", "false", "no", "off", "нет", "выкл", ""}
@@ -204,8 +113,8 @@ def parse_level(value: Any, default: str = "INFO") -> int:
     return LEVELS.get(raw, LEVELS.get(str(default).upper(), LEVELS["INFO"]))
 
 
-def as_path(value: Any, base: Path = PROJECT_ROOT) -> Path:
-    """Значение -> Path. Относительный путь считается от корня репозитория."""
+def as_path(value: Any, base: Path = USER_ROOT) -> Path:
+    """Относительные пути к данным считаются от каталога пользователя."""
     text = str(value or "").strip()
     if not text:
         return base
@@ -213,23 +122,9 @@ def as_path(value: Any, base: Path = PROJECT_ROOT) -> Path:
     return raw if raw.is_absolute() else (base / raw)
 
 
-def resolve_binary(value: Any, base: Path = PROJECT_ROOT) -> Path:
-    """Путь к БИНАРНИКУ sing-box, а не к папке поставки.
-
-    Настройка singbox.path исторически указывала на папку (в ней лежат и
-    sing-box.exe, и sing-box, и libcronet.so). Но запускать надо файл:
-    create_subprocess_exec на каталоге падает с WinError 5 «Отказано в
-    доступе», и выглядит это как проблема прав, хотя это неверный путь.
-
-    Принимаем и папку, и файл:
-      * папка   -> ищем внутри sing-box.exe (Windows) или sing-box (иначе);
-      * файл    -> берём как есть;
-      * пусто   -> папка поставки по умолчанию.
-    """
-    # База — корень репозитория: в config.yaml пути пишутся относительно
-    # него (singbox-subscribe/sing-box), и повторно приклеивать их к папке
-    # нельзя — получалось singbox-subscribe\sing-box\singbox-subscribe\sing-box.
-    raw = as_path(value, PROJECT_ROOT)
+def resolve_binary(value: Any, default: Path = ROOT / "sing-box") -> Path:
+    """Относительный путь к программе считается от корня проекта."""
+    raw = as_path(value or default, PROJECT_ROOT)
     if raw.is_dir():
         candidates = (
             ("sing-box.exe", "sing-box")
@@ -295,31 +190,16 @@ class Field:
         # знает, что он чекер. Оставляем "инструмент.настройка".
         return ".".join(parts[-2:])
 
-    @property
-    def env_name(self) -> str:
-        """Ведущее имя в старом .env (первое из legacy)."""
-        return self.legacy[0] if self.legacy else ""
-
     def cast(self, value: Any) -> Any:
         """Приводит значение к типу поля. Мусор -> значение по умолчанию."""
         if self.kind == "path":
-            return as_path(value) if value is not None else as_path(self.default)
+            return as_path(value) if str(value or "").strip() else as_path(self.default)
         if self.kind == "table":
             return as_table(value, self.default)
         fn = _CASTS.get(self.kind, as_str)
         return fn(value, self.default)
 
     def comment(self) -> str:
-        """Строка-комментарий, которая встаёт над настройкой в YAML.
-
-        Имена из старого .env здесь НЕ упоминаются: обычные настройки
-        читаются из config.yaml и больше ниоткуда, а .env остался хранилищем
-        секретов. Строка «(в .env это ИМЯ)» выглядела как рабочая инструкция
-        и подсказывала править то, что давно ничего не решает.
-
-        legacy остаётся в схеме — по нему читаются СЕКРЕТЫ (.env) и ключи
-        командной строки, но в человекочитаемый конфиг это не выносится.
-        """
         parts = [self.doc] if self.doc else []
         if self.unit:
             parts.append(f"({self.unit})")
@@ -330,43 +210,27 @@ class Field:
         return "\n".join(parts).strip() or self.key
 
 
-#: Таблица настроек. ЕДИНСТВЕННОЕ место, где настройка определена.
-#:
-#: Порядок строк = порядок групп и настроек в сгенерированном конфиге.
-#:
-#: legacy — имена из старого .env. Обычные настройки по ним БОЛЬШЕ НЕ
-#: читаются: config.yaml — единственный их источник. legacy остался ради
-#: секретов (они и правда живут в .env) и ключей командной строки, поэтому
-#: старые установки не отваливаются, но подмешать устаревшее имя в конфиг
-#: уже нельзя.
 _SCHEMA: tuple = (
 
-    # ------------------------------- CORE: центральная база, зоны stable
     Field("core", "purge_stable_below", "int", 0, "Нижний порог stable: серверы ниже этого значения не импортируются в проверку", legacy=("PURGE_STABLE_BELOW",)),
     Field("core", "new_server_stable", "int", 5, "stable нового сервера до первого удачного пинга: сколько неудач он переживёт", legacy=("NEW_SERVER_STABLE",)),
     Field("core", "shield_cycles", "int", 96, "«Щит»: после удачного пинга stable поднимается не ниже этого значения", legacy=("SHIELD_CYCLES",)),
 
-    # --------------- SINGBOX: ядро проверки, общее для всех инструментов
-    # Умолчание — минимум, который реально нужен: жив ли сервер, куда он
-    # дотягивается и не закрыт ли сервис по региону. Остальные чекеры
-    # (country, service_access, speed) остаются доступными: их достаточно
-    # вписать в этот список, но по умолчанию они не тратят время.
     Field("singbox", "enabled_checkers", "list",
-          ["url_probe", "reachability", "api_service", "browser_service"],
+          ["url_probe", "reachability"],
           "Какие проверяющие алгоритмы запускать и в каком порядке. Это список"
           " включённых инструментов; настройки каждого — в singbox.checkers.<имя>",
-          values="url_probe, country, reachability, api_service, browser_service, "
+          values="url_probe, country, ip_info, reachability, api_service, browser_service, "
                  "service_access, speed, all, none",
           legacy=("PIPELINE_CHECKERS",)),
     Field("singbox", "check_workers", "int", 2, "Сколько процессов sing-box работают ОДНОВРЕМЕННО (главный рычаг скорости)", legacy=("PIPELINE_CHECK_WORKERS",)),
     Field("singbox", "port", "int", 7891, "Базовый порт mixed-inbound sing-box: каждый батч берёт свой свободный", legacy=("SING_BOX_PORT",)),
+    Field("singbox", "port_range_start", "int", 40000, "Начало диапазона временных портов"),
+    Field("singbox", "port_range_end", "int", 49000, "Конец диапазона временных портов"),
+    Field("singbox", "capture_log", "bool", False, "Сохранять вывод sing-box"),
     Field("singbox", "path", "binary", ROOT / "sing-box",
           "Путь к sing-box: можно указать папку поставки (бинарник найдётся сам)"
           " или файл напрямую", legacy=("SING_BOX_PATH",)),
-    # Архив аномальных батчей. Обычный прогон следов не оставляет: конфиг
-    # удаляется, а вывод процесса живёт только в памяти. Когда батч кончается
-    # ничем («no_results», 0.1 с, ни одной строки), разбираться не по чему —
-    # поэтому подозрительные батчи целиком кладутся в logs/singbox/<id>/.
     Field("singbox", "keep_failed_batches", "str", "error",
           "Какие батчи сохранять в logs/singbox: конфиг, вывод и meta.json."
           " error — только сбои (no_results, config_error, spawn_error);"
@@ -380,7 +244,6 @@ _SCHEMA: tuple = (
           unit="папок",
           legacy=("SINGBOX_KEEP_FAILED_BATCHES_LIMIT", "KEEP_FAILED_BATCHES_LIMIT")),
 
-    # ------------------------- url_probe: жив ли сервер (решающий чекер)
     Field("singbox.checkers.url_probe", "url", "str", "https://cp.cloudflare.com/gen_204", "URL проверки доступности: лёгкий 204-ответ", legacy=("URLTEST_URL",)),
     Field("singbox.checkers.url_probe", "batch_size", "int", 100, "Сколько серверов уходит в один запуск sing-box", legacy=("URLTEST_BATCH_SIZE", "PIPELINE_BATCH_SIZE")),
     Field("singbox.checkers.url_probe", "timeout", "float", 20.0, "Запас времени сверх расчётного дедлайна батча", unit="сек", legacy=("PIPELINE_CHECK_TIMEOUT",)),
@@ -388,9 +251,8 @@ _SCHEMA: tuple = (
     Field("singbox.checkers.url_probe", "max_attempts", "int", 3, "Сколько раз повторять батч при сбое ЗАПУСКА sing-box", legacy=("PIPELINE_MAX_ATTEMPTS",)),
     Field("singbox.checkers.url_probe", "max_retries", "int", 3, "Сколько раз сервер возвращается в очередь, если вердикта не было", legacy=("PIPELINE_MAX_RETRIES",)),
 
-    # ----------------- reachability: до каких целей дозванивается прокси
     Field("singbox.checkers.reachability", "enabled", "bool", True, "Профилировать, до каких целевых сайтов дотягивается прокси", legacy=("REACHABILITY_ENABLED",)),
-    Field("singbox.checkers.reachability", "urls_file", "path", PROJECT_ROOT / "config" / "reachability_targets.json", "Файл со списком целей (urls) и правилами разбора их ответов", legacy=("REACHABILITY_TARGETS_FILE",)),
+    Field("singbox.checkers.reachability", "urls_file", "path", USER_ROOT / "config" / "reachability_targets.json", "Файл со списком целей (urls) и правилами разбора их ответов", legacy=("REACHABILITY_TARGETS_FILE",)),
     Field("singbox.checkers.reachability", "concurrency", "int", 16, "Сколько прокси обрабатывать параллельно в одном процессе sing-box", legacy=("REACHABILITY_CONCURRENCY",)),
     Field("singbox.checkers.reachability", "per_proxy_concurrency", "int", 6, "Сколько целей ОДНОГО прокси опрашивается одновременно", legacy=("REACHABILITY_PER_PROXY_CONCURRENCY",)),
     Field("singbox.checkers.reachability", "timeout", "float", 20.0, "Таймаут одного целевого запроса. Мягкий по умолчанию: 6 с отсекали медленные, но рабочие прокси", unit="сек", legacy=("REACHABILITY_TIMEOUT",)),
@@ -400,18 +262,15 @@ _SCHEMA: tuple = (
     Field("singbox.checkers.reachability", "min_stable", "int", 0, "С какого stable начинать профилировать (ниже — не трогаем)", legacy=("REACHABILITY_MIN_STABLE",)),
     Field("singbox.checkers.reachability", "global_tag", "str", "Global", "Тег сервера, набравшего группу merge с этим именем", legacy=("REACHABILITY_GLOBAL_TAG",)),
 
-    # -------------------- api_service: работает ли сервис с этого адреса
     Field("singbox.checkers.api_service", "enabled", "bool", True, "Проверять сервис HTTP-запросом с ключом (дёшево, без браузера)", legacy=("SERVICE_CHECK_ENABLED",)),
     Field("singbox.checkers.api_service", "min_stable", "int", 0, "С какого stable проверять сервисы", legacy=("SERVICE_CHECK_MIN_STABLE",)),
     Field("singbox.checkers.api_service", "concurrency", "int", 8, "Сколько серверов проверять параллельно", legacy=("SERVICE_CHECK_CONCURRENCY",)),
     Field("singbox.checkers.api_service", "tag_open", "str", "service", "Тег сервера, у которого сервис открыт", legacy=("SERVICE_CHECK_TAG_OPEN",)),
 
-    # ------------------------------------------- country: страна сервера
     Field("singbox.checkers.country", "enabled", "bool", True, "Определять страну для серверов без известной страны", legacy=("COUNTRY_CHECK_ENABLED",)),
     Field("singbox.checkers.country", "concurrency", "int", 8, "Сколько прокси проверять параллельно", legacy=("COUNTRY_CHECK_CONCURRENCY",)),
     Field("singbox.checkers.country", "timeout", "float", 10.0, "Таймаут чтения одного geo-запроса (пробуется до 3 эндпоинтов)", unit="сек", legacy=("COUNTRY_CHECK_TIMEOUT",)),
 
-    # ------------------- ip_info: ISP, город и признак датацентра (dc/res)
     Field("singbox.checkers.ip_info", "enabled", "bool", True, "Определять ISP, город и признак датацентра для отбора чистых IP", legacy=("IP_INFO_ENABLED",)),
     Field("singbox.checkers.ip_info", "concurrency", "int", 8, "Сколько прокси проверять параллельно", legacy=("IP_INFO_CONCURRENCY",)),
     Field("singbox.checkers.ip_info", "timeout", "float", 10.0, "Таймаут чтения одного запроса о провайдере", unit="сек", legacy=("IP_INFO_TIMEOUT",)),
@@ -420,7 +279,6 @@ _SCHEMA: tuple = (
     Field("singbox.checkers.ip_info", "learn_ratio", "float", 0.8, "Какая доля наблюдений должна совпасть для вердикта (0.5-0.99)", legacy=("IP_INFO_LEARN_RATIO",)),
     Field("singbox.checkers.ip_info", "peeringdb", "bool", True, "Спрашивать PeeringDB про незнакомый ASN (имя и признак Cable/DSL/ISP)", legacy=("IP_INFO_PEERINGDB",)),
 
-    # ---------------------------- speed: замер скорости и доступ к сайту
     Field("singbox.checkers.speed", "enabled", "bool", True, "Мерить скорость и проверять доступ к целевому сайту", legacy=("SPEED_ENABLED",)),
     Field("singbox.checkers.speed", "site_url", "str", "https://gemini.google.com/", "Сайт для проверки доступа (Gemini режет дата-центровые и VPN-адреса)", legacy=("SPEED_SITE_URL",)),
     Field("singbox.checkers.speed", "sources", "list", [], "Источники замера; пусто = все (cloudflare, ovh, google, microsoft, github)", legacy=("SPEED_SOURCES",)),
@@ -434,7 +292,6 @@ _SCHEMA: tuple = (
     Field("singbox.checkers.speed", "tag_prefix", "str", "speed-", "Префикс тегов скорости", legacy=("SPEED_TAG_PREFIX",)),
     Field("singbox.checkers.speed", "tier_tags", "table", {"fast": "speed-fast", "ok": "speed-ok", "slow": "speed-slow", "blocked": "speed-blocked", "geo": "speed-geo"}, "Тег для каждой категории скорости", legacy=("SPEED_TAG_FAST", "SPEED_TAG_OK", "SPEED_TAG_SLOW", "SPEED_TAG_BLOCKED", "SPEED_TAG_GEO")),
 
-    # ------------- browser_service: проверка сервиса настоящим браузером
     Field("singbox.checkers.browser_service", "enabled", "bool", True, "Включить браузерную проверку сервиса", legacy=("BROWSER_SERVICE_ENABLED",)),
     Field("singbox.checkers.browser_service", "service", "str", "gemini",
           "Имя сервиса из browser/services.py: задаёт URL, профиль сессии"
@@ -452,42 +309,29 @@ _SCHEMA: tuple = (
     Field("singbox.checkers.browser_service", "attempts", "int", 2, "Сколько заходов на один сервер, прежде чем вынести вердикт", legacy=("PIPELINE_BROWSER_ATTEMPTS",)),
     Field("singbox", "verdict_ttl_hours", "float", 6.0, "Сколько часов живёт вердикт сервиса (gemini-chat, gemini-api) до перепроверки", unit="часов", legacy=("VERDICT_TTL_HOURS",)),
     Field("singbox.checkers.browser_service", "candidate_tags", "str", "gemini-api,gemini-chat,gemini", "Серверы с какими метками берёт браузер (all = все живые)", legacy=("PIPELINE_BROWSER_CANDIDATE_TAGS",)),
-    Field("singbox.checkers.browser_service", "chunk", "int", 5, "Сколько серверов браузер берёт за один заход (свой цикл, параллельно проверке)", legacy=("PIPELINE_BROWSER_CHUNK",)),
-    Field("singbox.checkers.browser_service", "interval", "float", 20.0, "Пауза между заходами браузерного цикла", unit="сек", legacy=("PIPELINE_BROWSER_INTERVAL",)),
 
-    # --------------------- PIPELINE: очередь, этапы, проверки-дополнения
+    Field("pipeline", "interval", "float", 1800.0, "Интервал запусков start.py (0 — один цикл)", unit="сек"),
+    Field("pipeline", "preflight", "bool", True, "Проверять готовность при запуске start.py"),
+    Field("pipeline", "deploy_http_timeout", "float", 60.0, "Таймаут чтения ответа при публикации", unit="сек"),
     Field("pipeline", "discovery", "bool", True, "Искать новые серверы из подписок (асинхронно, расширяет базу)", legacy=("PIPELINE_DISCOVERY",)),
-    Field("pipeline", "discovery_concurrency", "int", 6, "Сколько источников подписок качать одновременно на этапе поиска", legacy=("PIPELINE_DISCOVERY_CONCURRENCY",)),
-    Field("pipeline", "download_concurrency", "int", 6, "Сколько источников качать параллельно при сборке merge.txt", legacy=("SUB_DOWNLOAD_CONCURRENCY",)),
+    Field("pipeline", "download_concurrency", "int", 6, "Сколько источников качать параллельно при поиске", legacy=("SUB_DOWNLOAD_CONCURRENCY",)),
     Field("pipeline", "enrich_timeout", "float", 180.0, "Таймаут чекеров-ДОПОЛНЕНИЙ (страна, достижимость, браузер)", unit="сек", legacy=("PIPELINE_ENRICH_TIMEOUT",)),
     Field("pipeline", "queue_persist", "bool", True, "Возвращать незавершённые записи очереди в работу при старте", legacy=("PIPELINE_QUEUE_PERSIST",)),
     Field("pipeline", "export_lists", "bool", True, "Экспортировать whitelist.txt после цикла", legacy=("PIPELINE_EXPORT_LISTS",)),
     Field("pipeline", "drain_timeout", "float", 0.0, "Сколько ждать опустошения очереди перед остановкой проверки (0 — ждать сколько нужно)", unit="сек", legacy=("PIPELINE_DRAIN_TIMEOUT",)),
-    Field("pipeline", "write_merge", "bool", True, "Записывать merge.txt (файл пула проверки) после наполнения очереди", legacy=("PIPELINE_WRITE_MERGE",)),
-    Field("pipeline", "custom_checkers_dir", "path", ROOT / "pipeline" / "checkers" / "custom", "Папка с ПОЛЬЗОВАТЕЛЬСКИМИ проверяющими алгоритмами", legacy=("PIPELINE_CUSTOM_CHECKERS_DIR",)),
+    Field("pipeline", "deploy_timeout", "float", 900.0, "Сколько максимум ждать деплой за прогон (0 — без лимита)", unit="сек", legacy=("PIPELINE_DEPLOY_TIMEOUT",)),
+    Field("pipeline", "custom_checkers_dir", "path", USER_ROOT / "checkers", "Каталог модулей проверки пользователя"),
 
-    # ----------------------------------- PATHS: файлы и каталоги проекта
-    # Пути к РАБОЧИМ файлам считаются от PROJECT_ROOT (корень репозитория), а
-    # не от ROOT (пакет). Пакет — только исполняемый код; шаблоны, подписки,
-    # база и логи лежат рядом с ним, чтобы их было видно и можно было править,
-    # не залезая внутрь пакета. Для пользователя config/ и source/ — его
-    # файлы, а singbox-subscribe/ — «чёрный ящик» программы.
-    Field("paths", "urls_file", "path", PROJECT_ROOT / "config" / "subs" / "urls.json", "Список ссылок на подписки", legacy=("URLS_FILE",)),
-    Field("paths", "merge_file", "path", PROJECT_ROOT / "source" / "merge.txt", "Файл пула проверки", legacy=("MERGE_FILE",)),
-    Field("paths", "whitelist_file", "path", PROJECT_ROOT / "source" / "whitelist.txt", "Выгрузка живых серверов", legacy=("WHITELIST_FILE",)),
-    Field("paths", "blacklist_file", "path", PROJECT_ROOT / "source" / "blacklist.txt", "Чёрный список", legacy=("BLACKLIST_FILE",)),
-    Field("paths", "servers_db_file", "path", PROJECT_ROOT / "source" / "servers.db", "Центральная база серверов", legacy=("SERVERS_DB_FILE",)),
-    Field("paths", "urltest_template", "path", ROOT / "config" / "urltest_template.json", "Шаблон конфига sing-box для проверки живости", legacy=("URLTEST_TEMPLATE",)),
-    Field("paths", "countrytest_template", "path", ROOT / "config" / "countrytest_template.json", "Шаблон конфига sing-box для прочих проверок", legacy=("COUNTRYTEST_TEMPLATE",)),
-    Field("paths", "config_template_dir", "path", PROJECT_ROOT / "config" / "templates", "Папка с шаблонами конфига для деплоя", legacy=("CONFIG_TEMPLATE_DIR",)),
-    # Времянки (batch_*.json, refine_*.json, browser_*.json) живут в отдельном
-    # каталоге .tmp_singbox/, а не рядом с бинарниками sing-box: в sing-box/
-    # лежат сами sing-box.exe и libcronet.so, они под гитом, и сгенерированные
-    # конфиги там выглядели как исходники. Весь .tmp_singbox/ в .gitignore.
-    Field("paths", "sing_box_output_dir", "path", ROOT / ".tmp_singbox", "Куда sing-box пишет временные конфиги батчей", legacy=("SING_BOX_OUTPUT_DIR",)),
+    Field("paths", "urls_file", "path", USER_ROOT / "config" / "subs" / "urls.json", "Список ссылок на подписки", legacy=("URLS_FILE",)),
+    Field("paths", "whitelist_file", "path", USER_ROOT / "output" / "whitelist.txt", "Выгрузка живых серверов", legacy=("WHITELIST_FILE",)),
+    Field("paths", "servers_db_file", "path", USER_ROOT / "source" / "servers.db", "Центральная база серверов", legacy=("SERVERS_DB_FILE",)),
+    Field("paths", "urltest_template", "path", USER_ROOT / "config" / "urltest_template.json", "Шаблон конфига sing-box для проверки живости", legacy=("URLTEST_TEMPLATE",)),
+    Field("paths", "countrytest_template", "path", USER_ROOT / "config" / "countrytest_template.json", "Шаблон конфига sing-box для прочих проверок", legacy=("COUNTRYTEST_TEMPLATE",)),
+    Field("paths", "service_checks_file", "path", USER_ROOT / "config" / "service_checks.json", "Правила проверки сервисов"),
+    Field("paths", "config_template_dir", "path", USER_ROOT / "config" / "templates", "Папка с шаблонами конфига для деплоя", legacy=("CONFIG_TEMPLATE_DIR",)),
+    Field("paths", "sing_box_output_dir", "path", USER_ROOT / ".tmp_singbox", "Куда sing-box пишет временные конфиги батчей", legacy=("SING_BOX_OUTPUT_DIR",)),
 
-    # -------------------------------------------------- LOG: логирование
-    Field("log", "dir_path", "path", PROJECT_ROOT / "logs", "Каталог логов", legacy=("LOG_DIR_PATH", "LOG_DIR")),
+    Field("log", "dir_path", "path", USER_ROOT / "logs", "Каталог логов", legacy=("LOG_DIR_PATH", "LOG_DIR")),
     Field("log", "level", "level", 20, "ПОРОГ: что попадает в файлы и консоль", values="DEBUG, INFO, WARNING, ERROR, CRITICAL, OFF", legacy=("LOG_LEVEL",)),
     Field("log", "console_level", "level", 20, "Порог КОНСОЛИ (файлы можно подробнее, консоль тише)", values="DEBUG, INFO, WARNING, ERROR, CRITICAL, OFF", legacy=("LOG_CONSOLE_LEVEL",)),
     Field("log", "file_name", "str", "app.log", "Главный файл (всё, что прошло порог)", legacy=("LOG_FILE_NAME",)),
@@ -500,16 +344,9 @@ _SCHEMA: tuple = (
     Field("log", "throttle_window", "float", 60.0, "Окно защиты от «пулемёта»", unit="сек", legacy=("LOG_THROTTLE_WINDOW",)),
     Field("log", "capture_stdout", "bool", False, "Заворачивать print() и сторонние библиотеки в логгер", legacy=("LOG_CAPTURE_STDOUT",)),
 
-    # -------------------------------------- WEB: API генератора конфигов
-    Field("web", "host", "str", "0.0.0.0", "Адрес, на котором слушает API", legacy=("FLASK_HOST",)),
-    Field("web", "port", "int", 8000, "Порт API", legacy=("FLASK_PORT",)),
 
-    # ---------------- DEPLOY: список блоков публикации (github / local)
-    # deploy — это СПИСОК блоков, а не набор полей. Нет блока — нет деплоя.
-    # Каждый блок: type, repo, token, templates, path, ... См. config.yaml.
-    Field("deploy", "blocks", "list", [], "Список блоков публикации: github (репозиторий) и local (файл на диске)"),
+    Field("deploy", "blocks", "list", [], "Список блоков публикации: github (репозиторий) или local и whitelist (файлы на диске)"),
 
-    # ------------------------ SERVICES: режим `python -m pipeline serve`
     Field("services", "discovery", "bool", True, "Служба поиска новых серверов", legacy=("SERVICE_DISCOVERY",)),
     Field("services", "collector", "bool", True, "Служба добора серверов из базы", legacy=("SERVICE_COLLECTOR",)),
     Field("services", "checker", "bool", True, "Служба проверки", legacy=("SERVICE_CHECKER",)),
@@ -518,12 +355,11 @@ _SCHEMA: tuple = (
     Field("services", "discovery_interval", "float", 3600.0, "Как часто скачивать подписки", unit="сек", legacy=("SERVICE_DISCOVERY_INTERVAL",)),
     Field("services", "collector_interval", "float", 60.0, "Как часто добирать серверы из базы в очередь", unit="сек", legacy=("SERVICE_COLLECTOR_INTERVAL",)),
     Field("services", "results_interval", "float", 2.0, "Как часто переносить вердикты в базу", unit="сек", legacy=("SERVICE_RESULTS_INTERVAL",)),
-    Field("services", "publisher_interval", "float", 1800.0, "Как часто обновлять whitelist/merge", unit="сек", legacy=("SERVICE_PUBLISHER_INTERVAL",)),
+    Field("services", "publisher_interval", "float", 1800.0, "Как часто обновлять список доступных серверов", unit="сек", legacy=("SERVICE_PUBLISHER_INTERVAL",)),
     Field("services", "publisher_deploy", "bool", False, "Публиковать (деплоить) списки при выгрузке", legacy=("SERVICE_PUBLISHER_DEPLOY",)),
 
-    # ------------- SECRETS: только config.secret.yaml, в git не попадает
     Field("secrets", "gh_deploy_token", "str", "", "Деплой-токен GitHub (Contents: read+write). Только для пуша", secret=True, legacy=("GH_DEPLOY_TOKEN",)),
-    Field("secrets", "gh_read_token", "str", "", "Read-only токен GitHub (Contents: read): вшивается в ссылки скачивания", secret=True, legacy=("GH_READ_TOKEN",)),
+    Field("secrets", "gh_read_token", "str", "", "Read-only токен GitHub (Contents: read): для проверки публикации", secret=True, legacy=("GH_READ_TOKEN",)),
     Field("secrets", "api_keys", "table", {}, "Ключи сервисов для api_service; в целях подставляются как $env:ИМЯ", secret=True, legacy=("GEMINI_API_KEY", "OPENROUTER_API_KEY")),
 )
 
@@ -547,63 +383,34 @@ def fields_of(group: str) -> list[Field]:
     return [f for f in _SCHEMA if f.group == group]
 
 # ============================================================================
-# ЧТЕНИЕ СЛОЁВ
-# ============================================================================
 
 def read_env_file(path: Path) -> dict[str, str]:
-    """Читает .env в словарь. Разбор намеренно простой."""
-    out: dict[str, str] = {}
-    try:
-        raw = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return out
-    for line in raw.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        if line.startswith("export "):
-            line = line[7:].lstrip()
-        key, _, value = line.partition("=")
-        key = key.strip()
-        if not key:
-            continue
-        value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in _QUOTES:
-            value = value[1:-1]
-        out[key] = value
-    return out
+    return {key: value for key, value in dotenv_values(path, interpolate=False).items() if value is not None}
+
+
+def secret_value(name: str) -> str:
+    """Читает секрет без изменения окружения дочерних процессов."""
+    return os.environ.get(name, get_config().file_secrets.get(name, ""))
+
+
+class ConfigError(ValueError):
+    """Конфигурация повреждена или её нельзя безопасно записать."""
 
 
 def load_yaml_file(path: Path) -> dict[str, Any]:
-    """Читает YAML-конфиг. Нет файла — пустой словарь.
-
-    Битый YAML — тоже пустой словарь и предупреждение: конфиг правят
-    руками, и опечатка в отступе не должна ронять прогон без объяснения.
-    """
     try:
-        raw = path.read_text(encoding="utf-8")
-    except OSError:
+        data = yaml.safe_load(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
         return {}
-    try:
-        data = yaml.safe_load(raw)
-    except yaml.YAMLError as exc:
-        warnings.warn(f"конфиг {path.name} не разобран: {exc}", RuntimeWarning, stacklevel=2)
-        return {}
+    except (yaml.YAMLError, OSError, UnicodeError) as exc:
+        raise ConfigError(f"Не удалось прочитать YAML {path}") from exc
     if data is None:
         return {}
     if not isinstance(data, dict):
-        warnings.warn(
-            f"конфиг {path.name}: ожидался словарь верхнего уровня, "
-            f"получено {type(data).__name__}",
-            RuntimeWarning, stacklevel=2,
-        )
-        return {}
+        raise ConfigError(f"Ожидается словарь в {path}")
     return data
 
 
-#: Ключи, словарь которых — ЗНАЧЕНИЕ, а не ветка структуры. Без этого списка
-#: secrets.api_keys развернулся бы в secrets.api_keys.GEMINI_API_KEY и
-#: настройка потерялась бы.
 _LEAF_TABLES = {"secrets.api_keys", "singbox.checkers.speed.tier_tags"}
 
 
@@ -629,32 +436,7 @@ def flatten(node: Any, prefix: str = "") -> dict[str, Any]:
     return out
 
 
-def dotted(node: Any, prefix: str = "") -> dict[str, Any]:
-    """Как flatten, но с ДВОЙНОЙ записью: и полный путь, и короткий.
-
-    Настройка singbox.checkers.reachability.timeout доступна и как
-    reachability.timeout — иначе код писал бы имя группы целиком там,
-    где и без того ясно, о чём речь.
-    """
-    out = flatten(node, prefix)
-    for path, value in list(out.items()):
-        parts = path.split(".")
-        for cut in range(1, len(parts)):
-            out.setdefault(".".join(parts[cut:]), value)
-    return out
-
-
 def secret_values(source: Mapping[str, str]) -> dict[str, Any]:
-    """Достаёт из .env ТОЛЬКО секреты.
-
-    .env — не слой конфигурации, а хранилище секретов. Обычные настройки
-    читаются из config.yaml и больше ниоткуда: раньше .env подмешивался в
-    общий разбор, и одно устаревшее имя в нём молча перебивало конфиг —
-    именно так max_ping_ms возвращался к 500 при записанных в файле 5000.
-
-    Здесь остаются ровно те поля схемы, у которых secret=True, плюс ключи
-    сервисов: GEMINI_API_KEY -> secrets.api_keys.GEMINI_API_KEY.
-    """
     out: dict[str, Any] = {}
     for name, field in BY_LEGACY.items():
         if not field.secret or name not in source:
@@ -673,504 +455,144 @@ def secret_values(source: Mapping[str, str]) -> dict[str, Any]:
     return out
 
 
-# ============================================================================
-# КОНФИГ
-# ============================================================================
-
-class ConfigError(ValueError):
-    """Конфиг не собрался: файл уже есть, писать некуда, тому подобное."""
-
-
-#: Группа -> {старое имя поля: значение из новой группы}. Заполняется в
-#: config.settings: схема не обязана знать, какие имена были у кода раньше.
-_FALLBACK: dict[str, dict[str, Any]] = {}
-
-
 class Group(dict):
-    """Настройки одной группы: и s.reachability.timeout, и s["reachability"]["timeout"].
-
-    Возвращается методом Config.group(). Без этого класса обращение к группе
-    точкой давало бы обычный словарь, и settings.log.level падало бы с
-    AttributeError там, где settings["log"]["level"] работает: две формы
-    доступа обязаны вести себя одинаково.
-
-    ``fallback`` — поля, которые переехали в другую группу при разделении
-    конфига по инструментам. Заполняется вызывающим кодом (config.settings),
-    чтобы старые имена вроде pipeline.checkers продолжали работать.
-    """
-
-    def __init__(self, values: Mapping[str, Any], *,
-                 fallback: Mapping[str, Any] | None = None) -> None:
-        super().__init__(values)
-        #: Поля, переехавшие в другую группу: «поле -> значение».
-        self.fallback: dict[str, Any] = dict(fallback or {})
+    """Настройки группы с доступом по ключу и через точку."""
 
     def __getattr__(self, name: str) -> Any:
-        if name.startswith("_"):
-            raise AttributeError(name)
         try:
             return self[name]
         except KeyError as exc:
-            moved = self.fallback.get(name)
-            if moved is not None:
-                return moved
             raise AttributeError(name) from exc
 
 
 class Config(dict):
-    """Собранные настройки: доступ точкой, по полному и по короткому пути."""
-
-    #: Откуда пришло каждое значение (для `config show` и разбора полётов).
-    sources: dict[str, str]
-
     def __init__(self, values: Mapping[str, Any], sources: Mapping[str, str] | None = None):
         super().__init__(values)
         self.sources = dict(sources or {})
-
-    # --------------------------------------------------------------- доступ
-    def __getattr__(self, name: str) -> Any:
-        if name.startswith("_"):
-            raise AttributeError(name)
-        if name in self:
-            return self[name]
-        # Имя группы (singbox, log, reachability) отдаём словарём её настроек:
-        # так работают и settings.log.level, и settings.reachability.timeout.
-        field = BY_SHORT.get(name)
-        if field is not None:
-            return self.get(field.path, field.cast(field.default))
-        if name in GROUPS:
-            return self.group(name)
-        # Группа по последнему уровню: reachability -> singbox.checkers.reachability.
-        for group in GROUPS:
-            if group.rsplit(".", 1)[-1] == name:
-                return self.group(group)
-        raise AttributeError(name)
+        self.file_secrets: dict[str, str] = {}
 
     def value(self, path: str, default: Any = None) -> Any:
-        """Значение по короткому или полному пути.
+        field = BY_SHORT.get(path)
+        return self.get(field.path if field else path, default)
 
-        Значения хранятся по ПОЛНОМУ пути (singbox.checkers.reachability
-        .timeout), а код спрашивает коротким (reachability.timeout):
-        перевод между ними делает схема, а не угадывание.
-        """
-        if path in self:
-            return self[path]
-        field = BY_PATH.get(path) or BY_SHORT.get(path)
-        if field is not None:
-            return self.get(field.path, field.cast(field.default))
-        return default
+    def group(self, group: str) -> Group:
+        return Group({f.key: self.value(f.path) for f in fields_of(group)})
 
-    def field(self, path: str) -> Field | None:
-        """Описание настройки (тип, комментарий, секретность)."""
-        return BY_PATH.get(path) or BY_SHORT.get(path)
-
-    def group(self, group: str) -> "Group":
-        """Все настройки группы: доступ и точкой, и подпиской."""
-        return Group(
-            {f.key: self.value(f.short) for f in fields_of(group)},
-            fallback=_FALLBACK.get(group, {}),
-        )
-
-    def group_tree(self, group: str) -> dict[str, Any]:
-        """Группа вложенным словарём — так же, как она выглядит в YAML."""
-        out: dict[str, Any] = {}
-        for f in fields_of(group):
-            out[f.key] = self.value(f.short)
-        return out
-
-    # --------------------------------------------------------------- вывод
     def as_dict(self) -> dict[str, Any]:
-        """Все НЕсекретные значения по именам полей — для логов и отладки."""
-        return {f.path: self.value(f.short) for f in _SCHEMA if not f.secret}
+        return {f.path: self._public(f) for f in _SCHEMA if not f.secret}
 
     def describe(self) -> dict[str, Any]:
-        """Полная картина: значение, откуда взято, секрет ли.
+        return {f.path: {"value": self._public(f), "source": self.sources.get(f.path, "default"),
+                         "secret": f.secret} for f in _SCHEMA}
 
-        Секреты заменяются на *** либо на пометку «не задан»: объект
-        настроек печатают целиком, и это не должно стоить утечки токена.
-        """
-        out: dict[str, Any] = {}
-        for f in _SCHEMA:
-            value = self.value(f.short)
-            if f.secret:
-                shown: Any = "***" if _has_value(value) else "(не задан)"
-            else:
-                shown = value
-            out[f.path] = {
-                "value": shown,
-                "source": self.sources.get(f.path, "default"),
-                "secret": f.secret,
-            }
-        return out
-
-    def secrets(self) -> dict[str, Any]:
-        """Только секреты — для записи в config.secret.yaml."""
-        return {f.path: self.value(f.short) for f in _SCHEMA if f.secret}
+    def _public(self, field: Field) -> Any:
+        value = self.value(field.path)
+        if field.secret:
+            return "***" if value else "(не задан)"
+        if field.path == "deploy.blocks":
+            return [{k: "***" if k in {"token", "read_token"} and v else v
+                     for k, v in block.items()} if isinstance(block, dict) else block
+                    for block in value]
+        return value
 
 
-def _has_value(value: Any) -> bool:
-    """Есть ли у настройки непустое значение (для маскировки секретов)."""
-    if value is None:
-        return False
-    if isinstance(value, (dict, list, tuple, set)):
-        return len(value) > 0
-    return str(value).strip() != ""
-
-
-#: Кэш собранного конфига: конфиг читается один раз на процесс.
 _CONFIG: Config | None = None
 
 
 def init_config(**overrides: Any) -> Config:
-    """Собирает конфиг ОДИН раз и запоминает его на процесс.
-
-    Вызывается точкой входа (main.py / pipeline.__main__ / тест). Всё
-    остальное берёт настройки отсюда, а не импортирует константы.
-    """
     global _CONFIG
-    if _CONFIG is not None and not overrides:
-        return _CONFIG
-    _CONFIG = build_config(overrides=overrides or None)
+    if _CONFIG is None or overrides:
+        _CONFIG = build_config(overrides=overrides)
     return _CONFIG
 
 
 def get_config() -> Config:
-    """Конфиг процесса; собирается при первом обращении.
-
-    Ленивое создание здесь — единственное место автосоздания: настройка
-    логирования и разбор аргументов командной строки обязаны работать ДО
-    инициализации.
-    """
-    global _CONFIG
-    if _CONFIG is None:
-        _CONFIG = build_config()
-    return _CONFIG
+    return init_config()
 
 
 def reset_config() -> None:
-    """Сбрасывает кэш конфига (тесты и перезагрузка после правки файла)."""
     global _CONFIG
     _CONFIG = None
 
 
-def build_config(
-    *,
-    overrides: Mapping[str, Any] | None = None,
-    config_file: Path | None = None,
-    env_file: Path | None = None,
-    env: Mapping[str, str] | None = None,
-) -> Config:
-    """Собирает настройки из всех слоёв.
+def build_config(*, overrides: Mapping[str, Any] | None = None,
+                 config_file: Path | None = None, env_file: Path | None = None,
+                 env: Mapping[str, str] | None = None) -> Config:
+    cfg_path = config_file or CONFIG_FILE
+    env_path = env_file or ENV_FILE
+    values = {f.path: f.cast(f.default) for f in _SCHEMA}
+    sources = {f.path: "default" for f in _SCHEMA}
 
-    overrides — значения от кода (аргументы CLI, тесты); они сильнее всего
-    остального. Ключом может быть полный путь, короткий путь, имя поля,
-    а для совместимости — старое имя из .env.
-    """
-    cfg_path = CONFIG_FILE if config_file is None else config_file
-    env_path = ENV_FILE if env_file is None else env_file
-
-    values: dict[str, Any] = {f.path: f.cast(f.default) for f in _SCHEMA}
-    sources: dict[str, str] = {f.path: "default" for f in _SCHEMA}
-    #: Значения, пришедшие из .env, — чтобы секреты можно было переприменить
-    #: ПОСЛЕ config.yaml (см. ниже).
-    from_env: dict[str, Any] = {}
-
-    def apply(raw: Mapping[str, Any], origin: str, *, strict: bool,
-              secrets_only: bool = False, is_config_file: bool = False) -> None:
-        # Значение пишется ровно один раз — по ПОЛНОМУ пути: короткое имя
-        # (reachability.timeout) лишь дубль, добавленный dotted().
-        flat = flatten(raw)
-        unknown: list[str] = []
-        for path, value in flat.items():
-            # deploy — список блоков, а не группа. flatten() отдаёт его
-            # листом "deploy"; кладём в поле deploy.blocks.
-            if path == "deploy" and isinstance(value, list):
-                values["deploy.blocks"] = value
-                sources["deploy.blocks"] = origin
-                continue
-            field = BY_PATH.get(path) or BY_LEGACY.get(path) or BY_SHORT.get(path)
-            if field is None:
-                unknown.append(path)
-                continue
-            if field.secret and value is None:
-                continue
-            if secrets_only and not field.secret:
-                continue
-            if not secrets_only and field.secret:
-                # коммитится, и ключ уехал бы в git. Значение оттуда НЕ
-                # применяем и говорим об этом громко.
-                if is_config_file:
-                    warnings.warn(
-                        f"{origin}: секрет {field.path} в обычном конфиге — "
-                        f"он не применён. Секреты держат в .env, файл "
-                        f"которого в .gitignore.",
-                        RuntimeWarning, stacklevel=3,
-                    )
-                continue
-            values[field.path] = field.cast(value)
-            sources[field.path] = origin
-        if unknown and strict:
-            warnings.warn(
-                f"{origin}: неизвестных настроек {len(unknown)}: "
-                + ", ".join(sorted(unknown)[:6])
-                + ("…" if len(unknown) > 6 else ""),
-                RuntimeWarning, stacklevel=3,
-            )
-
-    # --- слои, от слабого к сильному ------------------------------------
-    # 1) config.yaml — ЕДИНСТВЕННЫЙ источник обычных настроек.
-    if cfg_path.exists():
-        apply(load_yaml_file(cfg_path), cfg_path.name, strict=True, is_config_file=True)
-
-    # 2) .env — только секреты. Это не слой конфигурации: обычные настройки
-    #    из него НЕ читаются, иначе устаревшее имя в файле молча перебивало
-    #    бы config.yaml (так max_ping_ms возвращался к 500 при 5000 в конфиге).
-    env_values = read_env_file(env_path) if env_path.exists() else {}
-    if env is not None:
-        env_values.update({str(k): v for k, v in env.items()})
-    if env_values:
-        apply(secret_values(env_values), "env-file", strict=False, secrets_only=True)
-
-    if overrides:
-        normalized: dict[str, Any] = {}
-        for key, value in overrides.items():
-            if value is None:
-                continue
-            field = BY_PATH.get(key) or BY_LEGACY.get(key) or BY_SHORT.get(key)
-            if field is None and key in BY_KEY and len(BY_KEY[key]) == 1:
+    def apply(raw: Mapping[str, Any], origin: str, *, secrets: bool = False) -> None:
+        for key, value in flatten(raw).items():
+            if key == "deploy" and isinstance(value, list):
+                key = "deploy.blocks"
+            field = BY_PATH.get(key) or BY_SHORT.get(key) or BY_LEGACY.get(key)
+            if origin == "override" and field is None and len(BY_KEY.get(key, ())) == 1:
                 field = BY_KEY[key][0]
-            normalized[field.path if field else key] = value
-        apply(normalized, "override", strict=False)
+            if field is None:
+                warnings.warn(f"{origin} — неизвестная настройка {key}", RuntimeWarning, stacklevel=3)
+                continue
+            if field.secret != secrets:
+                warnings.warn(f"{field.path} доступен только через .env", RuntimeWarning, stacklevel=3)
+                continue
+            if value is not None:
+                values[field.path] = field.cast(value)
+                sources[field.path] = origin
 
-    return Config(values, sources)
-
-
-#: Строки, которые в YAML надо цитировать всегда: иначе станут bool/null.
-_YAML_RESERVED = {
-    "true", "false", "yes", "no", "on", "off", "null", "~", "",
-}
-
-
-def _quote(text: str) -> str:
-    """Строка в двойных кавычках с экранированием."""
-    escaped = text.replace("\\", "\\\\")
-    escaped = escaped.replace('"', '\\"')
-    return '"' + escaped + '"'
-
-
-def _scalar(value: Any) -> str:
-    """Значение -> строка YAML. Цитируем там, где иначе смысл теряется."""
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, (int, float)):
-        return str(value)
-    if value is None:
-        return "null"
-    text = str(value)
-    if text.lower() in _YAML_RESERVED:
-        return _quote(text)
-    # Одиночные {, }, [ и ] в YAML начинают поток или словарь, поэтому
-    # {{SERVER_IP}} и подобное обязано быть в кавычках.
-    if re.fullmatch(r"[A-Za-z0-9_./:$-]+", text) and not text.startswith(("-", ":")):
-        return text
-    return _quote(text)
-
-
-def _wrap(text: str, width: int = 74) -> list[str]:
-    """Комментарий с переносом по словам, с ведущим "# " на каждой строке.
-
-    Пустая строка во входе даёт "#": так описание и подсказка «(в .env это
-    ...)» разделяются, а не слипаются в одну фразу.
-    """
-    lines: list[str] = []
-    for paragraph in text.split("\n"):
-        if not paragraph.strip():
-            lines.append("#")
-            continue
-        current = ""
-        for word in paragraph.split():
-            if not current:
-                current = word
-            elif len(current) + 1 + len(word) <= width:
-                current += " " + word
-            else:
-                lines.append("# " + current)
-                current = word
-        if current:
-            lines.append("# " + current)
-    return lines
+    apply(load_yaml_file(cfg_path), cfg_path.name)
+    file_values = read_env_file(env_path) if env_path.exists() else {}
+    env_values = {**file_values, **(os.environ if env is None else env)}
+    apply(secret_values(env_values), "env", secrets=True)
+    apply(overrides or {}, "override")
+    config = Config(values, sources)
+    config.file_secrets = file_values
+    return config
 
 
 def logging_name(level: Any) -> str:
-    """Числовой уровень -> человекочитаемое имя (в конфиге видно глазом)."""
-    number = as_int(level, 20)
-    for name, value in LEVELS.items():
-        if value == number and name not in {"WARN", "FATAL"}:
-            return name
-    return str(level)
-
-
-def _default_yaml_value(field: Field) -> Any:
-    """Значение по умолчанию в том виде, в каком оно пишется в конфиг."""
-    value = field.cast(field.default)
-    if field.kind == "level":
-        return logging_name(value)
-    # "binary" тоже путь: singbox.path разрешается до файла (resolve_binary),
-    # и без этой ветки в конфиг попадал АБСОЛЮТНЫЙ путь текущей машины —
-    # файл переставал работать у кого угодно ещё.
-    if field.kind in ("path", "binary"):
-        # В конфиге пишем путь ОТНОСИТЕЛЬНО репозитория: абсолютный путь
-        # с чужой машины в чужом конфиге — источник тихих ошибок.
-        try:
-            return value.relative_to(PROJECT_ROOT).as_posix()
-        except ValueError:
-            return value.as_posix()
-    return value
-
-
-def _render_field(field: Field, indent: str, lines: list[str],
-                  values: Mapping[str, Any] | None = None) -> None:
-    """Настройка с комментарием: ключ и значение (скаляр, список, таблица).
-
-    Значение берётся из ``values``, если оно там есть: так в файл попадает
-    то, что действует сейчас, а не умолчание из схемы.
-    """
-    for comment in _wrap(field.comment()):
-        lines.append(indent + comment)
-    value = _default_yaml_value(field)
-    if values is not None and field.path in values:
-        value = values[field.path]
-        if field.kind == "level":
-            # Уровень в конфиге пишется ИМЕНЕМ (INFO), а не числом 20:
-            # числом его потом никто не читает глазом, и при ручной правке
-            # легко поставить «25».
-            value = logging_name(value)
-        elif field.kind in ("path", "binary"):
-            # Живое значение пути абсолютное (оно пришло из Settings); в
-            # коммитимый конфиг пишем относительный путь, иначе файл
-            # бесполезен на другой машине. Ветка та же, что у умолчания:
-            # иначе singbox.path уезжал в файл абсолютным путём этой машины.
-            if value:
-                try:
-                    value = Path(value).relative_to(PROJECT_ROOT).as_posix()
-                except (ValueError, TypeError):
-                    value = Path(value).as_posix()
-    if field.kind == "list" and value:
-        lines.append(f"{indent}{field.key}:")
-        for item in value:
-            lines.append(f"{indent}  - {_scalar(item)}")
-        return
-    if field.kind == "table" and value:
-        lines.append(f"{indent}{field.key}:")
-        for key, item in dict(value).items():
-            lines.append(f"{indent}  {key}: {_scalar(item)}")
-        return
-    if isinstance(value, list):
-        lines.append(f"{indent}{field.key}: []")
-        return
-    if isinstance(value, Mapping):
-        lines.append(f"{indent}{field.key}: {{}}")
-        return
-    lines.append(f"{indent}{field.key}: {_scalar(value)}")
+    return next((name for name, value in LEVELS.items() if value == level
+                 and name not in {"WARN", "FATAL"}), str(level))
 
 
 def render_config(values: Mapping[str, Any] | None = None) -> str:
-    """Собирает текст config.yaml: комментарии, группы и РАБОЧИЕ значения.
-
-    Значения берутся из ``values`` (это эффективный конфиг: то, что реально
-    действует с учётом .env), а чего там нет — из схемы. Файл получается
-    живым: он не описывает, что «можно было бы задать», а показывает, что
-    задано сейчас.
-
-    СЕКРЕТОВ ЗДЕСЬ НЕТ. Ключи и токены живут в .env, который не коммитится;
-    группа secrets в файл не попадает вовсе, а не пишется пустой. Так конфиг
-    можно спокойно коммитить и показывать, не проверяя построчно, не уехал ли
-    в него ключ.
-
-    Группа — это путь в YAML: "singbox.checkers.reachability" пишется
-    вложенными словарями, а настройки группы идут под ней.
-    """
-    lines: list[str] = []
-    lines.append("# " + "=" * 76)
-    lines.append("# singbox-subs-finder — конфигурация")
-    lines.append("#")
-    lines.append("# Здесь лежат ОБЫЧНЫЕ настройки: то, что действует сейчас.")
-    lines.append("# Секретов нет — ключи и токены живут в .env, который в .gitignore.")
-    lines.append("#")
-    lines.append("# Приоритет слоёв, от сильного к слабому:")
-    lines.append("#   аргументы CLI > системное окружение > config.yaml")
-    lines.append("#   > значения по умолчанию из схемы.")
-    lines.append("#")
-    lines.append("# .env — НЕ слой настроек, а хранилище секретов: ключи и токены")
-    lines.append("# читаются только оттуда (см. группу secrets в схеме).")
-    lines.append("#")
-    lines.append("# Группа — это инструмент: настройки одного чекера лежат в")
-    lines.append("# singbox.checkers.<имя>, общее ядро проверки — в singbox.")
-    lines.append("# Список включённых чекеров — singbox.enabled_checkers.")
-    lines.append("# " + "=" * 76)
-
-    # Группы пишутся ОДНИМ деревом. У singbox.checkers.url_probe,
-    # singbox.checkers.reachability и прочих общий префикс: если объявлять
-    # "singbox:" в каждой группе заново, в YAML получится дубль ключа, и
-    # уцелеет только последняя ветка — ровно это и теряло все чекеры, кроме
-    # одного. Поэтому общие уровни объявляются один раз, а заголовок группы
-    # ставится там, где ветка начинается.
-    emitted: list[str] = []
+    """Сериализует схему с пояснениями и без секретов."""
+    lines = ["# Обычные настройки. Секреты помещайте в .env рядом с этим файлом.",
+             "# Пути к данным считаются от каталога пользователя, singbox.path — от корня проекта."]
+    previous: list[str] = []
     for group in GROUPS:
         if group == "secrets":
             continue
-        items = fields_of(group)
-        if not items:
-            continue
         parts = group.split(".")
-        shared = 0
-        while (shared < len(parts) and shared < len(emitted)
-               and parts[shared] == emitted[shared]):
-            shared += 1
-
         lines.append("")
-        # Заголовок называет ГРУППУ, а вложенность видна по отступам ниже.
-        # Полный путь ("singbox.checkers.url_probe") дублировал бы то, что и
-        # так читается в YAML, и выходил за ширину строки; оставляем хвост
-        # пути — имя инструмента.
-        lines.append("# " + "-" * 76)
-        lines.append("# " + parts[-1] + "  (" + ".".join(parts[:-1]) + ")"
-                     if len(parts) > 1 else "# " + parts[-1])
-        lines.append("# " + "-" * 76)
-        for depth in range(shared, len(parts)):
-            lines.append("  " * depth + f"{parts[depth]}:")
+        for depth, name in enumerate(parts):
+            if previous[:depth + 1] != parts[:depth + 1]:
+                lines.append("  " * depth + name + ":")
+        previous = parts
         indent = "  " * len(parts)
-        for field in items:
-            _render_field(field, indent, lines, values)
-        emitted = parts
-    lines.append("")
-    return "\n".join(lines)
+        for field in fields_of(group):
+            value = (values or {}).get(field.path, field.default)
+            if field.kind == "level":
+                value = logging_name(value)
+            elif field.kind in {"binary", "path"}:
+                base = PROJECT_ROOT if field.kind == "binary" else USER_ROOT
+                path = Path(value)
+                value = (path.relative_to(base) if path.is_relative_to(base) else path).as_posix()
+            elif field.path == "deploy.blocks":
+                value = Config({field.path: value})._public(field)
+            lines.extend(indent + "# " + line for line in field.comment().splitlines())
+            dumped = yaml.safe_dump({field.key: value}, sort_keys=False, allow_unicode=True)
+            lines.extend(indent + line for line in dumped.splitlines())
+    return "\n".join(lines) + "\n"
 
 
 def write_config(path: Path, *, force: bool = False,
                  values: Mapping[str, Any] | None = None) -> Path:
-    """Пишет config.yaml. Существующий не перезаписывается без force.
-
-    force=True заменяет файл целиком: он собирается из ``values`` (или из
-    умолчаний схемы) и теряет комментарии, которые там были. Для правки
-    значений файл достаточно отредактировать руками.
-    """
-    if path.exists() and not force:
-        raise ConfigError(
-            f"{path.name} уже существует — правьте его или укажите --force, "
-            f"чтобы перезаписать значениями по умолчанию"
-        )
+    content = render_config(values)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(render_config(values), encoding="utf-8")
+    try:
+        with path.open("w" if force else "x", encoding="utf-8") as stream:
+            stream.write(content)
+    except FileExistsError as exc:
+        raise ConfigError(f"{path} уже существует. Для перезаписи укажите --force.") from exc
     return path
-
-
-__all__ = [
-    "BY_KEY", "BY_LEGACY", "BY_PATH", "BY_SHORT", "CONFIG_FILE",
-    "Config", "ConfigError", "ENV_FILE", "Field", "GROUPS", "Group",
-    "LEVELS", "PROJECT_ROOT", "ROOT", "as_bool", "as_float", "as_int",
-    "as_list", "as_path", "as_str", "as_table", "build_config",
-    "dotted", "fields_of", "flatten", "get_config", "init_config",
-    "load_yaml_file", "logging_name", "parse_level", "read_env_file",
-    "render_config", "reset_config", "resolve_binary", "write_config",
-]

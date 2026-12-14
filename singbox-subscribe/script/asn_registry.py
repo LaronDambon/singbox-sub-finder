@@ -26,13 +26,15 @@ ip-api его не отдал, и слабый признак res для Cable/D
 from __future__ import annotations
 
 import threading
+from functools import lru_cache
+from weakref import WeakKeyDictionary
 
 import requests
 
 from config.settings import get_settings
-from script.logger_utils import get_project_logger
+from pipeline.logging_setup import get_logger
 
-LOGGER = get_project_logger("asn_registry")
+LOGGER = get_logger("asn_registry")
 
 PEERINGDB_URL = "https://www.peeringdb.com/api/net?asn={asn}"
 PEERINGDB_TIMEOUT = 8.0
@@ -45,45 +47,37 @@ _RES_INFO_TYPES = {"Cable/DSL/ISP"}
 REMOTE_LOOKUP_LIMIT = 200
 
 _lock = threading.Lock()
-_cache: dict[str, dict] | None = None
+_cache = WeakKeyDictionary()
 _remote_tried: set[str] = set()
-_store = None
 
 
-def _get_store():
-    global _store
-    if _store is None:
-        from script.server_store import ServerStore
+@lru_cache(maxsize=1)
+def _default_store(path):
+    from script.server_store import ServerStore
 
-        _store = ServerStore(get_settings().paths.servers_db_file)
-    return _store
+    return ServerStore(path)
 
 
-def _ensure_loaded() -> dict[str, dict]:
-    global _cache
-    if _cache is None:
-        with _lock:
-            if _cache is None:
-                try:
-                    _cache = _get_store().asn_known()
-                except Exception:  # noqa: BLE001 — без справочника работаем по встроенному списку
-                    _cache = {}
-    return _cache
+def _resolve_store(store):
+    if store is not None:
+        return store
+    return _default_store(get_settings().paths.servers_db_file)
 
 
-def kind_of(asn: str) -> str:
-    """Готовый вердикт по ASN из справочника ("" если ещё не знаем)."""
+def _ensure_loaded(store) -> dict[str, dict]:
+    # Разные запуски в одном процессе могут использовать разные базы.
+    with _lock:
+        if store not in _cache:
+            _cache[store] = store.asn_known()
+        return _cache[store]
+
+
+def kind_of(asn: str, *, store=None) -> str:
+    """Последнее известное значение из справочника выбранной базы."""
     key = str(asn or "").strip()
     if not key:
         return ""
-    return str((_ensure_loaded().get(key) or {}).get("kind") or "")
-
-
-def name_of(asn: str) -> str:
-    key = str(asn or "").strip()
-    if not key:
-        return ""
-    return str((_ensure_loaded().get(key) or {}).get("name") or "")
+    return str((_ensure_loaded(_resolve_store(store)).get(key) or {}).get("kind") or "")
 
 
 def _builtin_hosting(asn: str) -> bool:
@@ -125,7 +119,7 @@ def _lookup_peeringdb(asn: str) -> dict:
 
 
 def resolve(asn: str, *, hosting: bool = False, mobile: bool = False,
-            known: bool = False, allow_remote: bool = True) -> str:
+            known: bool = False, allow_remote: bool = True, store=None) -> str:
     """Итоговый kind для конкретного IP: dc | res | mobile | "".
 
     Порядок:
@@ -138,7 +132,8 @@ def resolve(asn: str, *, hosting: bool = False, mobile: bool = False,
     if hosting:
         return "dc"
     if key:
-        learned = kind_of(key)
+        store = _resolve_store(store)
+        learned = kind_of(key, store=store)
         if learned:
             return learned
         if _builtin_hosting(key):
@@ -150,7 +145,7 @@ def resolve(asn: str, *, hosting: bool = False, mobile: bool = False,
                 first = key not in _remote_tried
                 _remote_tried.add(key)
                 too_many = len(_remote_tried) > REMOTE_LOOKUP_LIMIT
-            if key in _ensure_loaded():
+            if key in _ensure_loaded(store):
                 first = False
             if too_many:
                 first = False
@@ -158,18 +153,15 @@ def resolve(asn: str, *, hosting: bool = False, mobile: bool = False,
                 remote = _lookup_peeringdb(key)
                 if remote.get("name") or remote.get("kind"):
                     try:
-                        _get_store().asn_set(
+                        store.asn_set(
                             key, name=remote.get("name", ""),
                             kind=remote.get("kind", ""), source="peeringdb",
                         )
-                    except Exception:  # noqa: BLE001
-                        pass
-                    with _lock:
-                        _ensure_loaded()[key] = {
-                            "name": remote.get("name", ""),
-                            "kind": remote.get("kind", ""),
-                            "source": "peeringdb",
-                        }
+                    except Exception as exc:  # noqa: BLE001
+                        LOGGER.debug("ASN: запись справочника не сохранена: %s", exc)
+                    else:
+                        with _lock:
+                            _cache.pop(store, None)
                 if remote.get("kind"):
                     return remote["kind"]
     if mobile:
@@ -179,7 +171,7 @@ def resolve(asn: str, *, hosting: bool = False, mobile: bool = False,
     return ""
 
 
-def observe(infos) -> int:
+def observe(infos, *, store=None) -> int:
     """Записывает наблюдения по ASN и обновляет кэш.
 
     infos — список словарей результата ip_info (asn, isp/asn_name,
@@ -201,7 +193,8 @@ def observe(infos) -> int:
         return 0
     try:
         cfg = get_settings().ip_info
-        changed = _get_store().asn_observe(
+        store = _resolve_store(store)
+        changed = store.asn_observe(
             rows,
             min_votes=int(getattr(cfg, "learn_min_votes", 3) or 3),
             ratio=float(getattr(cfg, "learn_ratio", 0.8) or 0.8),
@@ -211,7 +204,6 @@ def observe(infos) -> int:
         return 0
     if changed:
         with _lock:
-            global _cache
-            _cache = None
+            _cache.pop(store, None)
         LOGGER.info("ASN: вердикт обновлён у %d провайдеров", changed)
     return changed

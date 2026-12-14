@@ -1,180 +1,77 @@
-import json, os, time, requests, importlib, argparse, yaml, ruamel.yaml
+"""Разбор ссылок, сборка конфигураций и резервирование портов sing-box."""
+
+import importlib
+import json
+import logging
 import re
 import socket
 import sys
 import threading
-from utils import tool
-import warnings
+import time
 from copy import deepcopy
-from datetime import datetime
 from pathlib import Path
+from types import MappingProxyType
 from urllib.parse import urlparse
-from collections import OrderedDict
+
 from parsers.clash2base64 import clash2v2ray
+from utils import tool
 
 ROOT = Path(__file__).resolve().parents[1]
+LOGGER = logging.getLogger("singbox.main")
 
-from config.settings import get_settings
-from script.logger_utils import get_project_logger
-
-warnings.filterwarnings("ignore", category=requests.packages.urllib3.exceptions.DependencyWarning)
-warnings.filterwarnings("ignore", category=Warning, module="requests")
-
-parsers_mod = {}
-providers = None
-color_code = [31, 32, 33, 34, 35, 36, 91, 92, 93, 94, 95, 96]
-LOGGER = get_project_logger("main")
-
-
-def loop_color(text):
-    text = '\033[1;{color}m{text}\033[0m'.format(color=color_code[0], text=text)
-    color_code.append(color_code.pop(0))
-    return text
+# sing-box не поддерживает ShadowsocksR начиная с версии 1.6.
+UNSUPPORTED_PROTOCOLS = frozenset({"ssr"})
+_LOCAL_URI_PREFIXES = (
+    "vmess://", "vless://", "ss://", "ssr://", "trojan://", "tuic://",
+    "hysteria://", "hysteria2://", "hy2://", "wg://", "wireguard://",
+    "http2://", "socks://", "socks5://",
+)
+_parsers = None
+_parser_lock = threading.Lock()
 
 
 def init_parsers():
-    parsers_dir = ROOT / 'parsers'
-    for path, dirs, files in os.walk(str(parsers_dir)):
-        for file in files:
-            f = os.path.splitext(file)
-            if f[1] == '.py':
-                mod_name = f[0]
-                parsers_mod[mod_name] = importlib.import_module('parsers.' + mod_name)
+    """Загружает парсеры один раз и публикует только готовый реестр."""
+    global _parsers
+    if _parsers is None:
+        with _parser_lock:
+            if _parsers is None:
+                registry = {}
+                for path in sorted((ROOT / "parsers").glob("*.py")):
+                    if path.stem.startswith("_") or path.stem in UNSUPPORTED_PROTOCOLS:
+                        continue
+                    module = importlib.import_module(f"parsers.{path.stem}")
+                    parser = getattr(module, "parse", None)
+                    if callable(parser):
+                        registry[path.stem] = parser
+                _parsers = MappingProxyType(registry)
+    return _parsers
 
 
-def get_template():
-    template_dir = get_settings().paths.config_template_dir
-    template_files = os.listdir(template_dir)
-    template_list = [os.path.splitext(file)[0] for file in template_files if
-                     file.endswith('.json')]
-    template_list.sort()
-    return template_list
+def get_parser(node):
+    """Возвращает функцию разбора протокола или None."""
+    return init_parsers().get(tool.get_protocol(node))
 
 
-def load_json(path):
-    return json.loads(tool.readFile(path))
-
-
-def process_subscribes(subscribes):
-    nodes = {}
-    for subscribe in subscribes:
-        if 'enabled' in subscribe and not subscribe['enabled']:
+def nodes_filter(nodes, filters, group):
+    """Применяет правила шаблона в порядке объявления."""
+    for rule in filters:
+        if rule.get('for') and group not in rule['for']:
             continue
-        if 'sing-box-subscribe-doraemon.vercel.app' in subscribe['url']:
+        pattern = '|'.join(rule['keywords'])
+        if not pattern.strip():
             continue
-        _nodes = get_nodes(subscribe['url'])
-        if _nodes and len(_nodes) > 0:
-            add_prefix(_nodes, subscribe)
-            add_emoji(_nodes, subscribe)
-            nodefilter(_nodes, subscribe)
-            if subscribe.get('subgroup'):
-                subscribe['tag'] = subscribe['tag'] + '-' + subscribe['subgroup'] + '-' + 'subgroup'
-            if not nodes.get(subscribe['tag']):
-                nodes[subscribe['tag']] = []
-            nodes[subscribe['tag']] += _nodes
-        else:
-            #print('В этой подписке узлы не найдены, пропуск')
-            print('Узлы в этой подписке не найдены, пропуск')
-    tool.proDuplicateNodeName(nodes)
+        regex = re.compile(pattern)
+        exclude = rule['action'] == 'exclude'
+        nodes = [node for node in nodes if bool(regex.search(node['tag'])) != exclude]
     return nodes
 
 
-def nodes_filter(nodes, filter, group):
-    for a in filter:
-        if a.get('for') and group not in a['for']:
-            continue
-        nodes = action_keywords(nodes, a['action'], a['keywords'])
-    return nodes
-
-
-def action_keywords(nodes, action, keywords):
-    # Фильтры будут выполняться последовательно
-    # "filter":[
-    #         {"action":"include","keywords":[""]},
-    #         {"action":"exclude","keywords":[""]}
-    #     ]
-    temp_nodes = []
-    flag = False
-    if action == 'exclude':
-        flag = True
-    '''
-    # Фильтрация пустых ключевых слов
-    '''
-    # Объединение списка шаблонов в единый шаблон через '|'
-    combined_pattern = '|'.join(keywords)
-
-    # Если объединенный шаблон пуст или содержит только пробелы, вернуть исходные узлы
-    if not combined_pattern or combined_pattern.isspace():
-        return nodes
-
-    # Компиляция объединенного регулярного выражения
-    compiled_pattern = re.compile(combined_pattern)
-
-    for node in nodes:
-        name = node['tag']
-        # Использование регулярного выражения для проверки совпадения
-        match_flag = bool(compiled_pattern.search(name))
-
-        # Использование XOR для решения о включении узла на основе действия
-        if match_flag ^ flag:
-            temp_nodes.append(node)
-
-    return temp_nodes
-
-
-def add_prefix(nodes, subscribe):
-    if subscribe.get('prefix'):
-        for node in nodes:
-            node['tag'] = subscribe['prefix'] + node['tag']
-            if node.get('detour'):
-                node['detour'] = subscribe['prefix'] + node['detour']
-
-
-def add_emoji(nodes, subscribe):
-    if subscribe.get('emoji'):
-        for node in nodes:
-            # Тип передаём явно: в подписях вида "[🇺🇸] [vm-no-ws] [...]"
-            # от имени остаётся один флаг, и без протокола два разных
-            # сервера США получили бы одинаковый тег "🇺🇸".
-            node['tag'] = tool.rename(node['tag'], node.get('type'))
-            if node.get('detour'):
-                node['detour'] = tool.rename(node['detour'])
-
-
-def nodefilter(nodes, subscribe):
-    if subscribe.get('ex-node-name'):
-        ex_nodename = re.split(r'[,\|]', subscribe['ex-node-name'])
-        for exns in ex_nodename:
-            for node in nodes[:]:  # Итерация по копии nodes для безопасного удаления элементов
-                if exns in node['tag']:
-                    nodes.remove(node)
-
-
-# Хвостовые метки возможностей, которые export_whitelist_lines дописывает
-# к строке:  vmess://<base64>[openrouter][openai][speed-slow]
-# urllib такую строку не разбирает: в netloc появляются скобки, и он
-# принимает их за литерал IPv6 -> ValueError("Invalid IPv6 URL").
 _TAG_SUFFIX = re.compile(r"(?:\[[A-Za-z0-9_.\-]+\])+$")
 
 
 def strip_capability_tags(url):
-    """Отбрасывает метки, приклеенные к САМОЙ ссылке.
-
-    Формат строки whitelist: <uri>#<флажок> <протокол> <id>-ping-N-stable-N[метка]...
-
-    Метки нужны фильтрам шаблона и живут в ФРАГМЕНТЕ, после '#'. Их
-    трогать нельзя: тег узла берётся из фрагмента, и без меток ни один
-    узел не попадёт ни в одну группу (все группы выходят пустыми).
-
-    А вот у vmess фрагмента нет - имя сервера лежит в поле ps внутри
-    base64, - и метки оказываются приклеены прямо к ссылке:
-        vmess://<base64>[openrouter][openai][speed-slow]
-    urlparse такую строку не берёт: скобки в адресе он принимает за
-    литерал IPv6 и падает с ValueError("Invalid IPv6 URL").
-
-    Поэтому метки срезаются ТОЛЬКО до '#'. IPv6-адрес в скобках содержит
-    двоеточие и под шаблон не попадает.
-    """
+    """Снимает служебные суффиксы URI до #, сохраняя метки имени и скобки IPv6."""
     url = url or ""
     head, sep, tail = url.partition("#")
     head = _TAG_SUFFIX.sub("", head).strip()
@@ -188,55 +85,36 @@ def get_nodes(url):
     try:
         urlstr = urlparse(url)
     except ValueError:
-        # Страховка для ссылок, которые не разбираются даже без меток.
-        # Одна негодная ссылка не должна ронять разбор целиком: на боевой
-        # базе из-за одной такой строки не собирался ни один конфиг.
         return []
-    if not urlstr.scheme:
+    if url.startswith(_LOCAL_URI_PREFIXES):
+        content = url
+    elif urlstr.scheme in {"http", "https"}:
+        content = get_content_from_url(url)
+    elif urlstr.scheme:
+        return []
+    else:
         try:
             content = tool.b64Decode(url).decode('utf-8')
-            data = parse_content(content)
-            processed_list = []
-            for item in data:
-                if isinstance(item, tuple):
-                    processed_list.extend([item[0], item[1]])  # Обработка shadowtls
-                else:
-                    processed_list.append(item)
-            return processed_list
-        except:
-            content = get_content_form_file(url)
-    else:
-        content = get_content_from_url(url)
-    # print (content)
-    if type(content) == dict:
-        if 'proxies' in content:
-            share_links = []
-            for proxy in content['proxies']:
-                share_links.append(clash2v2ray(proxy))
-            data = '\n'.join(share_links)
-            data = parse_content(data)
-            processed_list = []
-            for item in data:
-                if isinstance(item, tuple):
-                    processed_list.extend([item[0], item[1]])  # Обработка shadowtls
-                else:
-                    processed_list.append(item)
-            return processed_list
-        elif 'outbounds' in content:
-            outbounds = []
-            excluded_types = {"selector", "urltest", "direct", "block", "dns"}
-            filtered_outbounds = [outbound for outbound in content['outbounds'] if outbound.get("type") not in excluded_types]
-            outbounds.extend(filtered_outbounds)
-            return outbounds
-    else:
-        data = parse_content(content)
-        processed_list = []
-        for item in data:
-            if isinstance(item, tuple):
-                processed_list.extend([item[0], item[1]])  # Обработка shadowtls
-            else:
-                processed_list.append(item)
-        return processed_list
+        except ValueError:
+            content = _read_subscription(Path(url))
+
+    if isinstance(content, dict):
+        if "proxies" in content:
+            content = "\n".join(clash2v2ray(proxy) for proxy in content["proxies"])
+        elif "outbounds" in content:
+            excluded = {"selector", "urltest", "direct", "block", "dns"}
+            return [node for node in content["outbounds"] if node.get("type") not in excluded]
+        else:
+            return []
+
+    nodes = []
+    for item in parse_content(content or ""):
+        # ShadowTLS возвращает пару связанных узлов.
+        if isinstance(item, tuple):
+            nodes.extend(item)
+        else:
+            nodes.append(item)
+    return nodes
 
 
 # Сколько одинаковых пропусков на протокол писать в debug.log за процесс.
@@ -246,14 +124,13 @@ _SKIP_LOG_LIMIT = 20
 _skip_log_counters: dict[str, int] = {}
 
 
-def _log_skipped_line(reason: str, proto: str | None, line: str) -> None:
-    """Пишет пропущенную строку в debug.log, но не более _SKIP_LOG_LIMIT раз
-    на протокол (дальше — только одна строка-уведомление)."""
+def _log_skipped_line(reason: str, proto: str | None) -> None:
+    """Ограничивает повторные сообщения, не записывая данные самой ссылки."""
     key = proto or "unknown"
     count = _skip_log_counters.get(key, 0) + 1
     _skip_log_counters[key] = count
     if count <= _SKIP_LOG_LIMIT:
-        LOGGER.debug("parse_content: %s (строка пропущена): %s", reason, line[:200])
+        LOGGER.debug("parse_content: %s (строка пропущена)", reason)
     elif count == _SKIP_LOG_LIMIT + 1:
         LOGGER.debug(
             "parse_content: протокол '%s': дальнейшие пропуски не логируются (счётчик)", key
@@ -261,10 +138,6 @@ def _log_skipped_line(reason: str, proto: str | None, line: str) -> None:
 
 
 def parse_content(content):
-    # firstline = tool.firstLine(content)
-    # # print(firstline)
-    # if not get_parser(firstline):
-    #     return None
     nodelist = []
     for t in content.splitlines():
         t = t.strip()
@@ -274,457 +147,105 @@ def parse_content(content):
         if not factory:
             proto = tool.get_protocol(t)
             if proto:
-                _log_skipped_line(f"нет парсера для протокола '{proto}'", proto, t)
+                _log_skipped_line(f"нет парсера для протокола '{proto}'", proto)
             else:
-                _log_skipped_line("не удалось определить протокол", None, t)
+                _log_skipped_line("не удалось определить протокол", None)
             continue
         try:
             node = factory(t)
-        except Exception as e:
-            node = None
-            LOGGER.warning("parse_content: парсер '%s' не смог разобрать строку: %s", tool.get_protocol(t), t[:200])
-            LOGGER.debug("parse_content: исключение при разборе: %s", e)
+        except Exception as exc:  # Ошибка одного парсера не прерывает разбор подписки.
+            proto = tool.get_protocol(t)
+            _log_skipped_line(f"парсер {proto}: {type(exc).__name__}", proto)
+            continue
         if node:
             nodelist.append(node)
         else:
             proto = tool.get_protocol(t)
-            _log_skipped_line(f"парсер '{proto}' вернул None", proto, t)
+            _log_skipped_line(f"парсер {proto} вернул None", proto)
     return nodelist
 
 
-#: Протоколы, которые sing-box больше не поддерживает. Разбирать их незачем:
-#: процесс на таком outbound не поднимается вовсе —
-#: "ShadowsocksR is deprecated and removed in sing-box 1.6.0".
-#: Строка уходит в чс ещё на разборе, а не в батч.
-UNSUPPORTED_PROTOCOLS = frozenset({"ssr"})
-
-
-def get_parser(node):
-    """Возвращает функцию разбора протокола или None.
-
-    providers может быть None: раньше это было причиной обязательного
-    «подкладывания» core.providers перед каждым разбором, а вместе с ним —
-    os.chdir() в шести местах. Сейчас отсутствие настроек просто значит
-    «исключений нет».
-    """
-    proto = tool.get_protocol(node)
-    if proto in UNSUPPORTED_PROTOCOLS:
-        return None
-    excluded = (providers or {}).get('exclude_protocol') or ''
-    if excluded:
-        eps = excluded.split(',')
-        if len(eps) > 0:
-            eps = [protocol.strip() for protocol in eps]
-            if 'hy2' in eps:
-                index = eps.index('hy2')
-                eps[index] = 'hysteria2'
-            if proto in eps:
-                return None
-    if not proto or proto not in parsers_mod.keys():
-        return None
-    return parsers_mod[proto].parse
-
-
-# Схемы, для которых get_nodes разбирает строку ЛОКАЛЬНО (без сетевых
-# запросов) — совпадает со списком prefixes в get_content_from_url.
-_LOCAL_URI_PREFIXES = (
-    "vmess://", "vless://", "ss://", "ssr://", "trojan://", "tuic://",
-    "hysteria://", "hysteria2://", "hy2://", "wg://", "wireguard://",
-    "http2://", "socks://", "socks5://",
-)
-
-
 def split_parsable_lines(lines):
-    """Делит строки на разбираемые и нет: (parsable, unparsable).
-
-    «Разбираемая» — строка, из которой получается хотя бы один outbound-dict,
-    то есть её реально можно проверить через sing-box. Всё остальное
-    (неизвестный протокол, отсутствие парсера, битый формат) проверить нельзя:
-    такие строки не должны попадать в пул проверки.
-
-    Используется на этапе сборки merge.txt, чтобы сразу отправить мусор в чс,
-    а не тратить на него батчи проверки в каждом цикле.
-    """
-    global providers
-    previous_providers = providers
-    old_cwd = os.getcwd()
+    """Отделяет локально разбираемые ссылки от непригодных для проверки."""
+    # Ошибка загрузки реестра должна прервать этап до отбраковки строк.
+    init_parsers()
     parsable: list[str] = []
     unparsable: list[str] = []
-    try:
-        os.chdir(ROOT)
-        init_parsers()
-        providers = {"exclude_protocol": "", "subscribes": []}
-        for raw in lines:
-            text = str(raw).strip()
-            if not text:
-                continue
-            # Только схемы, которые разбираются локально: иначе get_nodes
-            # попытается скачать строку как URL подписки.
-            if not text.startswith(_LOCAL_URI_PREFIXES):
-                unparsable.append(text)
-                continue
-            try:
-                nodes = get_nodes(text)
-            except Exception as exc:  # noqa: BLE001
-                LOGGER.debug("split_parsable_lines: ошибка разбора: %s", exc)
-                nodes = None
-            if nodes and any(isinstance(node, dict) for node in nodes):
-                parsable.append(text)
-            else:
-                unparsable.append(text)
-        return parsable, unparsable
-    finally:
-        os.chdir(old_cwd)
-        providers = previous_providers
+    for raw in lines:
+        text = str(raw).strip()
+        if not text:
+            continue
+        if not text.startswith(_LOCAL_URI_PREFIXES):
+            unparsable.append(text)
+            continue
+        nodes = get_nodes(text)
+        if any(isinstance(node, dict) for node in nodes):
+            parsable.append(text)
+        else:
+            unparsable.append(text)
+    return parsable, unparsable
 
 
 def get_content_from_url(url, n=10):
-    UA = ''
-    # print('Загрузка ссылки подписки: \033[31m' + url + '\033[0m')
-    prefixes = ["vmess://", "vless://", "ss://", "ssr://", "trojan://", "tuic://", "hysteria://", "hysteria2://",
-                "hy2://", "wg://", "wireguard://", "http2://", "socks://", "socks5://"]
-    if any(url.startswith(prefix) for prefix in prefixes):
-        response_text = tool.noblankLine(url)
-        return response_text
-    for subscribe in providers["subscribes"]:
-        if 'enabled' in subscribe and not subscribe['enabled']:
-            continue
-        if subscribe['url'] == url:
-            UA = subscribe.get('User-Agent', '')
-    response = tool.getResponse(url, custom_user_agent=UA)
-    concount = 1
-    while concount <= n and not response:
-        print('Ошибка подключения, выполняется попытка ' + str(concount) + ' из ' + str(n) + '...')
-        # print('Ошибка подключения, повторная попытка '+str(concount)+'/'+str(n)+'...')
+    """Возвращает текст подписки или конфигурацию в формате Clash / sing-box."""
+    if url.startswith(_LOCAL_URI_PREFIXES):
+        return tool.noblankLine(url)
+    response = tool.getResponse(url)
+    for _ in range(n):
+        if response:
+            break
         response = tool.getResponse(url)
-        concount = concount + 1
         time.sleep(1)
     if not response:
-        print('Ошибка получения данных, подписка пропускается')
-        # print('Ошибка при получении ссылки подписки, пропуск этой ссылки')
-        print('----------------------------')
-        pass
+        return ""
     try:
-        response_content = response.content
-        response_text = response_content.decode('utf-8-sig')  # utf-8-sig позволяет проигнорировать BOM
-        #response_encoding = response.encoding
-    except:
-        return ''
-    if response_text.isspace():
-        print('По ссылке подписки не получено никакого содержимого')
-        # print('Не получено ни одного прокси из ссылки подписки')
-        return None
-    if not response_text:
-        response = tool.getResponse(url, custom_user_agent='clashmeta')
-        response_text = response.text
-    if any(response_text.startswith(prefix) for prefix in prefixes):
-        response_text = tool.noblankLine(response_text)
-        return response_text
-    elif 'proxies' in response_text:
-        yaml_content = response.content.decode('utf-8')
-        response_text_no_tabs = yaml_content.replace('\t', ' ') #fuckU
-        yaml = ruamel.yaml.YAML()
+        text = response.content.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return ""
+    if not text:
+        response = tool.getResponse(url, custom_user_agent="clashmeta")
+        if not response:
+            return ""
+        text = response.text
+    if not text.strip():
+        return ""
+    if text.startswith(_LOCAL_URI_PREFIXES):
+        return tool.noblankLine(text)
+    if "proxies" in text:
+        from ruamel.yaml import YAML
+        from ruamel.yaml.error import YAMLError
+
         try:
-            response_text = dict(yaml.load(response_text_no_tabs))
-            return response_text
-        except:
-            pass
-    elif 'outbounds' in response_text:
+            return dict(YAML().load(text.replace("\t", " ")))
+        except (YAMLError, ValueError, TypeError):
+            return text
+    if "outbounds" in text:
         try:
-            response_text = json.loads(response.text)
-            return response_text
-        except:
-            response_text = re.sub(r'//.*', '', response_text)
-            response_text = json.loads(response_text)
-            return response_text
-    else:
-        try:
-            response_text = tool.b64Decode(response_text)
-            response_text = response_text.decode(encoding="utf-8")
-            # response_text = bytes.decode(response_text,encoding=response_encoding)
-        except:
-            pass
-            # traceback.print_exc()
-    return response_text
-
-
-def get_content_form_file(url):
-    # print('Загрузка ссылки подписки: \033[31m' + url + '\033[0m')
-    # encoding = tool.get_encoding(url)
-    file_extension = os.path.splitext(url)[1]  # Получение расширения файла
-    if file_extension.lower() == '.yaml':
-        with open(url, 'rb') as file:
-            content = file.read()
-        yaml_data = dict(yaml.safe_load(content))
-        share_links = []
-        for proxy in yaml_data['proxies']:
-            share_links.append(clash2v2ray(proxy))
-        node = '\n'.join(share_links)
-        processed_list = tool.noblankLine(node)
-        return processed_list
-    else:
-        data = tool.readFile(url)
-        data = bytes.decode(data, encoding='utf-8')
-        data = tool.noblankLine(data)
-        return data
-
-
-def save_config(path, nodes):
+            return json.loads(text)
+        except json.JSONDecodeError:
+            return json.loads(re.sub(r"//.*", "", text))
     try:
-        if 'auto_backup' in providers and providers['auto_backup']:
-            now = datetime.now().strftime('%Y%m%d%H%M%S')
-            if os.path.exists(path):
-                os.rename(path, f'{path}.{now}.bak')
-        if os.path.exists(path):
-            os.remove(path)
-            print(f"Файл удалён и будет сохранён заново: \033[33m{path}\033[0m")
-            # print(f"Конфигурационный файл сохранен в: \033[33m{path}\033[0m")
-        else:
-            print(f"Файл не существует, выполняется сохранение: \033[33m{path}\033[0m")
-            # print(f"Файл не существует, сохранение в: \033[33m{path}\033[0m")
-        tool.saveFile(path, json.dumps(nodes, indent=2, ensure_ascii=False))
-    except Exception as e:
-        print(f"Ошибка при сохранении конфигурационного файла: {str(e)}")
-        # print(f"Ошибка при сохранении конфигурационного файла: {str(e)}")
-        # Если произошла ошибка сохранения, попробовать сохранить еще раз через config_file_path
-        config_path = json.loads(temp_json_data).get("save_config_path", "config.json")
-        CONFIG_FILE_NAME = config_path
-        config_file_path = os.path.join('/tmp', CONFIG_FILE_NAME)
-        try:
-            if os.path.exists(config_file_path):
-                os.remove(config_file_path)
-                print(f"Файл удалён и будет сохранён заново: \033[33m{config_file_path}\033[0m")
-                # print(f"Конфигурационный файл сохранен в: \033[33m{config_file_path}\033[0m")
-            else:
-                print(f"Файл не существует, выполняется сохранение: \033[33m{config_file_path}\033[0m")
-                # print(f"Файл не существует, сохранение в: \033[33m{config_file_path}\033[0m")
-            tool.saveFile(config_file_path, json.dumps(nodes, indent=2, ensure_ascii=False))
-            # print(f"Конфигурационный файл сохранен в {config_file_path}")
-            # print(f"Конфигурационный файл сохранен в {config_file_path}")
-        except Exception as e:
-            os.remove(config_file_path)
-            print(f"Файл удалён: \033[33m{config_file_path}\033[0m")
-            # print(f"Файлы удалены: \033[33m{config_file_path}\033[0m")
-            print(f"Ошибка при повторном сохранении конфигурационного файла: {str(e)}")
-            # print(f"Ошибка при повторном сохранении конфигурационного файла: {str(e)}")
+        return tool.b64Decode(text).decode("utf-8")
+    except ValueError:
+        return text
 
 
-def set_proxy_rule_dns(config):
-    # dns_template = {
-    #     "tag": "remote",
-    #     "address": "tls://1.1.1.1",
-    #     "detour": ""
-    # }
-    config_rules = config['route']['rules']
-    outbound_dns = []
-    dns_rules = config['dns']['rules']
-    asod = providers["auto_set_outbounds_dns"]
-    for rule in config_rules:
-        if rule['outbound'] not in ['block', 'dns-out']:
-            if rule['outbound'] != 'direct':
-                outbounds_dns_template = \
-                    list(filter(lambda server: server['tag'] == asod["proxy"], config['dns']['servers']))[0]
-                dns_obj = outbounds_dns_template.copy()
-                dns_obj['tag'] = rule['outbound'] + '_dns'
-                dns_obj['detour'] = rule['outbound']
-                if dns_obj not in outbound_dns:
-                    outbound_dns.append(dns_obj)
-            if rule.get('type') and rule['type'] == 'logical':
-                dns_rule_obj = {
-                    'type': 'logical',
-                    'mode': rule['mode'],
-                    'rules': [],
-                    'server': rule['outbound'] + '_dns' if rule['outbound'] != 'direct' else asod["direct"]
-                }
-                for _rule in rule['rules']:
-                    child_rule = pro_dns_from_route_rules(_rule)
-                    if child_rule:
-                        dns_rule_obj['rules'].append(child_rule)
-                if len(dns_rule_obj['rules']) == 0:
-                    dns_rule_obj = None
-            else:
-                dns_rule_obj = pro_dns_from_route_rules(rule)
-            if dns_rule_obj:
-                dns_rules.append(dns_rule_obj)
-    # Очистка дублирующихся правил
-    _dns_rules = []
-    for dr in dns_rules:
-        if dr not in _dns_rules:
-            _dns_rules.append(dr)
-    config['dns']['rules'] = _dns_rules
-    config['dns']['servers'].extend(outbound_dns)
+def _read_subscription(path: Path):
+    data = path.read_bytes()
+    if path.suffix.lower() == ".yaml":
+        import yaml
 
-
-def pro_dns_from_route_rules(route_rule):
-    dns_route_same_list = ["inbound", "ip_version", "network", "protocol", 'domain', 'domain_suffix', 'domain_keyword',
-                           'domain_regex', 'geosite', "source_geoip", "source_ip_cidr", "source_port",
-                           "source_port_range", "port", "port_range", "process_name", "process_path", "package_name",
-                           "user", "user_id", "clash_mode", "invert"]
-    dns_rule_obj = {}
-    for key in route_rule:
-        if key in dns_route_same_list:
-            dns_rule_obj[key] = route_rule[key]
-    if len(dns_rule_obj) == 0:
-        return None
-    if route_rule.get('outbound'):
-        dns_rule_obj['server'] = route_rule['outbound'] + '_dns' if route_rule['outbound'] != 'direct' else \
-            providers["auto_set_outbounds_dns"]['direct']
-    return dns_rule_obj
-
-
-def pro_node_template(data_nodes, config_outbound, group):
-    if config_outbound.get('filter'):
-        data_nodes = nodes_filter(data_nodes, config_outbound['filter'], group)
-    return [node.get('tag') for node in data_nodes]
-
-
-def combin_to_config(config, data):
-    config_outbounds = config["outbounds"] if config.get("outbounds") else None
-    i = 0
-    for group in data:
-        if 'subgroup' in group:
-            i += 1
-            for out in config_outbounds:
-                if out.get("outbounds"):
-                    if out['tag'] == 'Proxy':
-                        out["outbounds"] = [out["outbounds"]] if isinstance(out["outbounds"], str) else out["outbounds"]
-                        if '{all}' in out["outbounds"]:
-                            index_of_all = out["outbounds"].index('{all}')
-                            out["outbounds"][index_of_all] = (group.rsplit("-", 1)[0]).rsplit("-", 1)[-1]
-                            i += 1
-                        else:
-                            out["outbounds"].insert(i, (group.rsplit("-", 1)[0]).rsplit("-", 1)[-1])
-            new_outbound = {'tag': (group.rsplit("-", 1)[0]).rsplit("-", 1)[-1], 'type': 'selector', 'outbounds': ['{' + group + '}']}
-            config_outbounds.insert(-2, new_outbound)
-            if 'subgroup' not in group:
-                for out in config_outbounds:
-                    if out.get("outbounds"):
-                        if out['tag'] == 'Proxy':
-                            out["outbounds"] = [out["outbounds"]] if isinstance(out["outbounds"], str) else out["outbounds"]
-                            out["outbounds"].append('{' + group + '}')
-    temp_outbounds = []
-    if config_outbounds:
-        # Получение значения "tag" для "type": "direct"
-        direct_item = next((item for item in config_outbounds if item.get('type') == 'direct'), None)
-        # Предварительная обработка шаблона all
-        for po in config_outbounds:
-            # Обработка исходящих подключений
-            if po.get("outbounds"):
-                if '{all}' in po["outbounds"]:
-                    o1 = []
-                    for item in po["outbounds"]:
-                        if item.startswith('{') and item.endswith('}'):
-                            _item = item[1:-1]
-                            if _item == 'all':
-                                o1.append(item)
-                        else:
-                            o1.append(item)
-                    po['outbounds'] = o1
-                t_o = []
-                check_dup = []
-                for oo in po["outbounds"]:
-                    # Избегание добавления дублирующихся узлов
-                    if oo in check_dup:
-                        continue
-                    else:
-                        check_dup.append(oo)
-                    # Обработка шаблона
-                    if oo.startswith('{') and oo.endswith('}'):
-                        oo = oo[1:-1]
-                        if data.get(oo):
-                            nodes = data[oo]
-                            t_o.extend(pro_node_template(nodes, po, oo))
-                        else:
-                            if oo == 'all':
-                                for group in data:
-                                    nodes = data[group]
-                                    t_o.extend(pro_node_template(nodes, po, group))
-                    else:
-                        t_o.append(oo)
-                if len(t_o) == 0:
-                    t_o.append(direct_item['tag'])  # Если outbound пуст, добавляем прямое подключение (direct)
-                    print('В outbound {} обнаружено 0 узлов, что приведёт к невозможности запуска sing-box; проверьте корректность шаблона config.'.format(
-                        po['tag']))
-                    # print('Sing-Box не может запуститься, так как не найдено прокси в outbound {}. Проверьте правильность шаблона конфигурации!!'.format(po['tag']))
-                    """
-                    config_path = json.loads(temp_json_data).get("save_config_path", "config.json")
-                    CONFIG_FILE_NAME = config_path
-                    config_file_path = os.path.join('/tmp', CONFIG_FILE_NAME)
-                    if os.path.exists(config_file_path):
-                        os.remove(config_file_path)
-                        print(f"Файл удалён: {config_file_path}")
-                        # print(f"Файлы удалены: {config_file_path}")
-                    sys.exit()
-                    """
-                po['outbounds'] = t_o
-                if po.get('filter'):
-                    del po['filter']
-    for group in data:
-        temp_outbounds.extend(data[group])
-    config['outbounds'] = config_outbounds + temp_outbounds
-    # Автоматическая настройка правил маршрутизации в правила DNS для предотвращения утечки DNS
-    dns_tags = [server.get('tag') for server in config['dns']['servers']]
-    asod = providers.get("auto_set_outbounds_dns")
-    if asod and asod.get('proxy') and asod.get('direct') and asod['proxy'] in dns_tags and asod['direct'] in dns_tags:
-        set_proxy_rule_dns(config)
-    # Извлечение содержимого типа wireguard
-    wireguard_items = [item for item in config['outbounds'] if item.get('type') == 'wireguard']
-    if wireguard_items:
-        endpoints = []
-        for item in wireguard_items:
-            endpoints.append(item)
-        new_config = OrderedDict()
-        for key, value in config.items():
-            new_config[key] = value
-            if key == 'outbounds':  # Вставка endpoint после outbounds
-                new_config['endpoints'] = endpoints
-        config = new_config
-        # Обновление outbounds, удаление типа wireguard
-        config['outbounds'] = [item for item in config['outbounds'] if item.get('type') != 'wireguard']
-    return config
-
-
-def updateLocalConfig(local_host, path):
-    header = {
-        'Content-Type': 'application/json'
-    }
-    r = requests.put(local_host + '/configs?force=false', json={"path": path}, headers=header)
-    print(r.text)
-
-
-def display_template(tl):
-    print_str = ''
-    for i in range(len(tl)):
-        print_str += loop_color('{index}、{name} '.format(index=i + 1, name=tl[i]))
-    print(print_str)
-
-
-# Пользовательская функция для парсинга аргумента в формат JSON
-def parse_json(value):
-    try:
-        return json.loads(value)
-    except json.JSONDecodeError:
-        raise argparse.ArgumentTypeError(f"Invalid JSON: {value}")
+        return dict(yaml.safe_load(data))
+    return data.decode("utf-8")
 
 
 def load_template(template_path):
     """Загружает JSON-шаблон конфигурации sing-box."""
-    return load_json(str(template_path))
+    return json.loads(Path(template_path).read_bytes())
 
 
 def validate_config_groups(config, *, strict: bool = True) -> list:
-    """Проверяет, что в конфиге нет группы без участников, в которую ведёт маршрут.
-
-    Пустая группа не роняет sing-box при старте: он запускается и молча не
-    выпускает трафик. Раньше это доходило до репозитория — проверка в
-    deploy_config смотрела только «есть ли хоть один настоящий outbound»,
-    и этого хватало. Проверено на реальных данных: группа proxy с
-    include ["Global"] оставалась пустой, потому что ни один сервер не
-    достигает всех целей, а route.final указывал именно на неё.
-
-    Возвращает список описаний пустых групп. При strict=True бросает
-    ConfigError вместо возврата.
-    """
+    """Возвращает пустые группы. В строгом режиме ссылка на такую группу вызывает ValueError."""
     groups = {}
     for ob in config.get("outbounds", []) or []:
         if not isinstance(ob, dict):
@@ -811,19 +332,6 @@ def tag_node(node: dict, key: str, index: int = 0) -> dict:
     copy = dict(node)
     copy["tag"] = tag_for_node(copy, key, index)
     return copy
-
-
-def apply_stable_tags(items) -> list:
-    """Проставляет узлам хэш-теги и возвращает копии.
-
-    items — список (node, key). Исходные словари не меняются.
-    """
-    out = []
-    for node, key in items:
-        copy = dict(node)
-        copy["tag"] = tag_for_node(copy, key)
-        out.append(copy)
-    return out
 
 
 def _unique_node_tags(nodes):
@@ -1087,27 +595,10 @@ def _route_target_tags(config, outbounds) -> set:
 
 
 def _drop_dangling_rules(config, outbounds) -> list:
-    """Убирает правила маршрута, ведущие в НЕСУЩЕСТВУЮЩУЮ группу.
+    """Оставляет только известные цели из outbounds и endpoints.
 
-    Группа не создаётся, если сервис не набрал ни одного сервера (см.
-    _drop_empty_groups). Правило маршрута в такую группу остаётся ссылкой
-    в никуда: sing-box либо откажется стартовать, либо отправит трафик
-    сервиса в общий контур, и пользователь будет думать, что сервис
-    работает. Поэтому правило УДАЛЯЕТСЯ: нет outbound — нет обращения.
-
-    Правила на существующие outbound не трогаются вовсе, включая
-    ip_is_private -> direct и whitelist-ru -> direct.
-
-    Правило с НЕСКОЛЬКИМИ outbound (список) чистится поэлементно: из него
-    выбрасываются только пропавшие имена. Если не осталось ни одного,
-    правило удаляется целиком.
-
-    ВАЖНО про endpoints. Маршрут может вести не только в outbound, но и в
-    endpoint — например wireguard-туннель wg-home из блока endpoints.
-    Раньше «существующими» считались только outbounds, поэтому правило
-    ip_cidr 10.32.64.0/24 -> wg-home удалялось как ссылка в никуда:
-    рабочая маршрутизация до домашней сети пропадала, хотя endpoint был
-    на месте. Теперь теги собираются из ОБОИХ разделов.
+    В списке целей удаляются только отсутствующие имена.
+    Правило без оставшихся целей удаляется целиком.
     """
     known = _route_target_tags(config, outbounds)
     route = config.get("route") or {}
@@ -1146,20 +637,7 @@ def _drop_dangling_rules(config, outbounds) -> list:
 
 
 def _repoint_empty_groups(config, outbounds) -> list:
-    """Направляет правила маршрута из пустых групп в общую.
-
-    Сервисная группа собирается пустой, когда её метку не набрал ни один
-    сервер. Правило маршрута в такой группе отдаёт трафик в никуда: группа
-    есть, участников нет. Перенаправляем правило в общую группу (proxy) —
-    она собирается по самой лёгкой проверке и пустой почти не бывает.
-
-    Шаг идёт ПОСЛЕ сборки узлов: только тогда видно, какие группы вышли
-    пустыми. Раньше он выполнялся на шаблоне, где пустыми были все группы
-    без разбора, и не делал ничего.
-
-    Группы не удаляем: клиент видит их в конфиге и понимает, какого
-    сервиса нет в базе. Возвращает список перенаправленных правил.
-    """
+    """Перенаправляет правила пустых групп в общую группу после сборки узлов."""
     groups = {
         str(o.get("tag")): o for o in outbounds
         if isinstance(o, dict) and o.get("type") in ("urltest", "selector")
@@ -1241,47 +719,10 @@ def find_free_port():
         return sock.getsockname()[1]
 
 
-#: Верхний порт, который вообще можно занять.
-MAX_PORT = 65535
-
-#: Диапазон, из которого берём порты для inbound'ов sing-box.
-#:
-#: Почему НЕ эфемерный. Windows отдаёт эфемерные порты из 49152-65535
-#: (netsh int ipv4 show dynamicport tcp). reserve_ports раньше начинал обход
-#: от порта, который только что выдала ОС, то есть шёл ПРЯМО по эфемерному
-#: диапазону — и ОС в тот же момент могла отдать тот же номер другому
-#: процессу. На 16 параллельных батчах это давало 2-6 отказов:
-#:   listen tcp 127.0.0.1:55159: bind: An attempt was made to access a socket
-#:   in a way forbidden by its access permissions
-#: При этом тот же порт успешно биндился из Python секундой позже — то есть
-#: порт был свободен, но занят в момент гонки.
-#:
-#: Свой диапазон ниже эфемерного эту гонку убирает: никто, кроме нас, эти
-#: номера не выдаёт. Верхняя граница 49000 выбрана ниже 49152, нижняя 40000 —
-#: выше обычных сервисов, которые могут занимать 3000-9000.
-#: Диапазон можно сдвинуть переменными окружения: браузерная проверка теперь
-#: живёт ОТДЕЛЬНЫМ процессом (своим циклом), и два процесса не должны
-#: подбирать одни и те же порты — проверка занятости и запуск sing-box не
-#: атомарны, гонка между ними реальна.
-PORT_RANGE_START = int(os.environ.get("SINGBOX_PORT_RANGE_START", "40000"))
-PORT_RANGE_END = int(os.environ.get("SINGBOX_PORT_RANGE_END", "49000"))
-#: Сколько неудачных проверок подряд допускаем, прежде чем признать неудачу.
-#: Нужно, чтобы цикл не крутился вечно, если свободных портов не хватит.
-PORT_SCAN_LIMIT = 20000
-
-
-#: Порты, выданные reserve_ports и ещё не возвращённые в оборот.
-#: Без этого два подряд вызова reserve_ports возвращали пересекающиеся
-#: наборы (замерено: A=[52909,52910,52911], B=[52910,52911,52912]), и два
-#: sing-box дрались за один и тот же порт — снаружи это выглядело как
-#: «батч не стартовал» и уходило в деление пополам.
+# Проверочный bind закрывает сокет. Резервирование защищает от выдачи одного
+# порта двум батчам до release_ports(), а при повторной проверке предпочтительны
+# ещё не использованные номера, пока предыдущий процесс освобождает сокеты.
 _RESERVED_PORTS: set[int] = set()
-#: Порты, которые УЖЕ побывали в работе. Их не выдаём повторно, пока есть
-#: свежие: при делении батча пополам родитель освобождает свои порты прямо
-#: перед рекурсией, и без этого списка ребёнок получал ровно те же номера
-#: (замерено: parent [58411,58412,58413] -> child [58412,58413,58414]).
-#: sing-box родителя к этому моменту ещё не отпустил сокеты, поэтому ребёнок
-#: не мог забиндиться и снова «не стартовал» — рекурсия вырождалась в цикл.
 _USED_PORTS: set[int] = set()
 _RESERVED_LOCK = threading.Lock()
 
@@ -1299,102 +740,30 @@ def release_ports(ports: "list[int] | tuple[int, ...] | None") -> None:
             _RESERVED_PORTS.discard(int(p))
 
 
-def _first_candidate() -> int:
-    """Первый кандидат для подбора: начало СВОЕГО диапазона.
-
-    Раньше здесь был find_free_port() — порт, который только что выдала ОС.
-    Это ставило нас в эфемерный диапазон, где с нами соревнуется система.
-    """
-    return PORT_RANGE_START
-
-
 def reserve_ports(count: int) -> list[int]:
-    """Подбирает count свободных TCP-портов на 127.0.0.1.
+    """Резервирует порты в диапазоне процесса или завершает подбор без частичной выдачи."""
+    if count <= 0:
+        return []
+    from config.settings import get_settings
 
-    Обход идёт вверх от эфемерного порта, который выдала ОС. Но эфемерный
-    диапазон ограничен сверху теми же 65535, и на загруженной машине обход
-    доходит до края раньше, чем наберётся нужное количество: bind() на
-    порту выше границы бросает OverflowError, и подбор падал целиком.
-
-    На краю диапазона берём у ОС новый эфемерный порт и продолжаем с него,
-    вместо того чтобы падать.
-
-    Выданные порты помечаются занятыми до release_ports(): проверка bind()
-    socket закрывает, то есть сама по себе порт НЕ удерживает, и без пометки
-    следующий вызов выдавал те же номера повторно.
-    """
+    settings = get_settings().singbox
+    start, end = int(settings.port_range_start), int(settings.port_range_end)
+    if not (1 <= start <= end <= 65535):
+        raise ValueError(f"Недопустимый диапазон портов sing-box: {start}–{end}")
     ports: list[int] = []
-    # Начинаем со СВОЕГО диапазона, а не с эфемерного порта ОС: эфемерный
-    # занят гонкой с системой (см. PORT_RANGE_START).
-    candidate = _first_candidate()
-    misses = 0
-    #: Пока False — избегаем и использованных портов тоже. Став True, когда
-    #: свежих не осталось; зарезервированные не берём никогда.
-    _allow_reuse = False
-    #: Прошли ли свой диапазон хотя бы раз (защита от бесконечного цикла).
-    _wrapped = False
-    # Весь подбор идёт под ОДНИМ замком.
-    #
-    # Раньше проверка «порт свободен» и запись в _RESERVED_PORTS были
-    # разнесены, и два потока успевали взять один и тот же номер: оба видели
-    # его свободным, оба удачно биндились (проверка сразу закрывает сокет и
-    # порт не удерживает) и оба его записывали. Замерено на 16 параллельных
-    # батчах: 4 падали с «listen tcp 127.0.0.1:51490: bind: Only one usage of
-    # each socket address», а выданные наборы пересекались:
-    # [51487..51490] и [51488..51491]. Снаружи это выглядело как «батч не
-    # стартовал, делю пополам».
     with _RESERVED_LOCK:
-        while len(ports) < count:
-            if misses > PORT_SCAN_LIMIT:
-                # Свежих не осталось. Раньше здесь ОЧИЩАЛСЯ _USED_PORTS
-                # целиком, и защита от повтора пропадала: два соседних набора
-                # снова пересекались (замерено: [54644..54649] и [54646..54651]),
-                # а sing-box, которого только что убили, ещё держал порт —
-                # отсюда «socket access permissions» на bind.
-                #
-                # Теперь повторяем только ИСПОЛЬЗОВАННЫЕ порты, но по-прежнему
-                # никогда не берём зарезервированные: занятые прямо сейчас
-                # (в полёте) опасны, а отслужившие — просто старые номера.
-                # bind ниже всё равно проверяет фактическую занятость.
-                if not _allow_reuse:
-                    _allow_reuse = True
-                    misses = 0
-                    candidate = find_free_port()
+        for reuse in (False, True):
+            for candidate in range(start, end + 1):
+                if candidate in _RESERVED_PORTS or (candidate in _USED_PORTS) != reuse:
                     continue
-                misses = 0
-                candidate = find_free_port()
-                continue
-            if candidate > PORT_RANGE_END:
-                if not _wrapped:
-                    # Прошли свой диапазон — один раз пробуем эфемерный,
-                    # чтобы не сдаваться на загруженной машине.
-                    _wrapped = True
-                    candidate = find_free_port()
-                    misses += 1
-                    continue
-                candidate = PORT_RANGE_START
-                misses += 1
-                continue
-            if candidate in _RESERVED_PORTS:
-                misses += 1
-                candidate += 1
-                continue
-            if not _allow_reuse and candidate in _USED_PORTS:
-                misses += 1
-                candidate += 1
-                continue
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                try:
-                    s.bind(("127.0.0.1", candidate))
-                except OSError:
-                    misses += 1
-                    candidate += 1
-                    continue
-            # Регистрируем СРАЗУ, под тем же замком: иначе следующий поток
-            # увидит порт свободным и заберёт его себе.
-            _RESERVED_PORTS.add(candidate)
-            _USED_PORTS.add(candidate)
-            ports.append(candidate)
-            misses = 0
-            candidate += 1
-    return ports
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                    try:
+                        sock.bind(("127.0.0.1", candidate))
+                    except OSError:
+                        continue
+                ports.append(candidate)
+                if len(ports) == count:
+                    _RESERVED_PORTS.update(ports)
+                    _USED_PORTS.update(ports)
+                    return ports
+    raise RuntimeError(f"Недостаточно свободных портов в диапазоне {start}–{end}: {len(ports)} из {count}")

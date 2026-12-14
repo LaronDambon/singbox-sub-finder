@@ -17,7 +17,6 @@ sing-box не отдаёт результат пачкой в конце — о�
 Разделение последнего состояния принципиально. Если по таймауту или из-за
 ошибки сборки конфига сервер не попал в вывод, он НЕ мёртвый — он
 непроверенный. Такой сервер возвращается в очередь, а не выписывается из базы.
-Раньше эти случаи не различались, и сломанный батч выглядел как «всё мертво».
 
 Модуль ничего не знает про subprocess: сюда подаются уже прочитанные строки.
 Так его можно тестировать без sing-box вообще.
@@ -75,12 +74,7 @@ REASON_RE = re.compile(
     r"use of closed network connection|network is unreachable)",
 )
 
-#: Строка, где sing-box сам отчитался об ошибке (не о конкретном сервере).
-#:
-#: Между уровнем и «[» стоит ЦВЕТ: sing-box пишет «\x1b[31mFATAL\x1b[0m[0000]».
-#: Регулярка ждала «FATAL[» и не находила ничего, поэтому fatal_lines всегда
-#: был пустым: причина падения батча терялась, а отчёт ограничивался общим
-#: «sing-box не вернул ни одного результата». Теперь ANSI-вставки не мешают.
+#: Между уровнем и меткой времени возможен управляющий код ANSI.
 FATAL_RE = re.compile(r"(FATAL|ERROR)\x1b\[[0-9;]*m?\[|(FATAL|ERROR)\[")
 
 #: Любая ANSI-раскраска: нужна, чтобы вычищать её из строк перед разбором.
@@ -247,12 +241,3 @@ def _reason_of(line: str) -> str:
         return "dns"
     match = REASON_RE.search(low)
     return match.group("reason") if match else ""
-
-
-def summarize(lines: list[str], *, expected: int = 0, name: str = "") -> BatchCollector:
-    """Разбирает готовый список строк (удобно для тестов и разбора инцидентов)."""
-    collector = BatchCollector(expected=expected, name=name)
-    for line in lines:
-        collector.feed(line)
-    collector.flush()
-    return collector

@@ -1,28 +1,16 @@
 # Центральная база серверов
 
-Единственный источник правды о серверах — SQLite-база `source/servers.db`.
-Код доступа: [script/server_store.py](../singbox-subscribe/script/server_store.py)
-(класс `ServerStore`), схема очередей — [pipeline/database.py](../singbox-subscribe/pipeline/database.py).
+Основная база SQLite по умолчанию находится в `user/source/servers.db`. Путь задаёт `paths.servers_db_file`. [ServerStore](../singbox-subscribe/script/server_store.py) отвечает за серверы, метки и вердикты. [Database](../singbox-subscribe/pipeline/database.py) обслуживает очереди и передаёт выбранное хранилище через `db.store`.
 
 ## Как открыть
 
-Только чтение, чтобы случайно не испортить базу во время работы pipeline:
+Для просмотра из корня проекта используйте SQLite в режиме чтения.
 
-```bash
-sqlite3 "file:source/servers.db?mode=ro" "SELECT COUNT(*) FROM servers;"
+```sh
+sqlite3 "file:user/source/servers.db?mode=ro" "SELECT COUNT(*) FROM servers;"
 ```
 
-В коде то же самое:
-
-```python
-import sqlite3
-conn = sqlite3.connect("file:source/servers.db?mode=ro", uri=True)
-conn.row_factory = sqlite3.Row
-conn.execute("PRAGMA query_only = ON")
-```
-
-База работает в режиме WAL, поэтому читать её можно одновременно с записью
-pipeline.
+Внутри программы для запросов шаблонов и проверки копии базы используется [read_only](../singbox-subscribe/script/storage.py). Перед первым запуском на старой базе сделайте резервную копию. Открытие через `ServerStore` применяет миграции схемы.
 
 ## Таблицы
 
@@ -33,7 +21,6 @@ pipeline.
 | `asn_info` | справочник автономных систем, расширяется сам |
 | `check_queue` | очередь на проверку |
 | `result_queue` | вердикты от службы проверки к службе записи |
-| `service_bans` | баны по паре (exit_ip, сервис) |
 
 ---
 
@@ -90,6 +77,7 @@ CREATE TABLE server_tags (
     ping_ms  INTEGER,            -- замер до цели; NULL = не мерили
     passed   INTEGER NOT NULL DEFAULT 0,
     kind     TEXT    NOT NULL DEFAULT 'service',
+    checked_at TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (tag, key)
 );
 CREATE INDEX idx_server_tags_key ON server_tags(key);
@@ -101,6 +89,7 @@ CREATE INDEX idx_server_tags_key ON server_tags(key);
 | `ping_ms` | задержка до цели этого тега (TTFB), мс; `NULL` если не измерялась |
 | `passed` | 1 — цель пройдена (или свойство подтверждено), 0 — только измерено |
 | `kind` | `service` — пройденный сервис, `geo` — свойство IP |
+| `checked_at` | Время подтверждённого вердикта в UTC. У обычной метки поле пустое. |
 
 ### Два вида тегов
 
@@ -154,7 +143,7 @@ ip-api.com флаги `hosting` и `mobile` для конкретного IP; о
 
 ---
 
-## Очереди и баны
+## Очереди и кэш
 
 `check_queue` — что ещё не проверено:
 
@@ -169,9 +158,9 @@ ip-api.com флаги `hosting` и `mobile` для конкретного IP; о
 `result_queue` — вердикты от проверки к записи (в обычном прогоне не
 используется, запись идёт сразу).
 
-`service_bans` — бан по паре (`exit_ip`, `service`): работает ли сервис с
-этого адреса. Ключ — IP выхода, а не прокси: один и тот же IP может стоять
-за десятком ссылок.
+Для кэша используется пара `(tag, key)` в `server_tags`. Подтверждённый успех получает `passed=1`, отказ получает `passed=0`. У таких строк заполнено поле `checked_at`. Неопределённый результат не заменяет известный вердикт. Срок действия задаёт `singbox.verdict_ttl_hours` (по умолчанию 6 часов). Учитывайте дату в собственных SQL-запросах, если нужны только свежие результаты.
+
+При открытии старой базы миграция переносит подтверждённые записи из `service_bans` с ключом сервера и датой проверки. Более свежие датированные записи сохраняются. После переноса старая таблица удаляется.
 
 ---
 

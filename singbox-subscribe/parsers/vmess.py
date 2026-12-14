@@ -5,19 +5,13 @@ def parse(data):
     info = data[8:]
     if not info or info.isspace():
         return None
-    # Фрагмент URI (#тэг) не является частью base64/query-тела vmess: он содержит
-    # имя с эмодзи-страны и прочими не-ASCII символами, которые ломали b64Decode
-    # (ValueError) и роняли разбор — такие конфиги уходили в None и чернели.
-    #
-    # НО у vmess фрагмент несёт МЕТКИ возможностей, дописанные экспортом
-    # whitelist: "#vmess 000071-...[openai][openai-best]". Имя сервера лежит
-    # внутри base64 в поле "ps", и без переноса меток в тег фильтры шаблона
-    # не находят ни одного узла — группы собираются пустыми.
+    # Имя находится в поле ps, служебные метки — во фрагменте после #.
+    # Фрагмент отделяем до декодирования base64.
     _fragment = ""
     if '#' in info:
         info, _fragment = info.split('#', 1)
     try:
-        if info.find('?') > -1: #fuck странный формат URI
+        if "?" in info:
             server_info = urlparse(info)
             netquery = dict(
                 (k, v if len(v) > 1 else v[0])
@@ -25,8 +19,8 @@ def parse(data):
             )
             try:
                 _path = tool.b64Decode(server_info.path).decode('utf-8').split("@")
-            except:
-                _path = (server_info.path).split("@")
+            except ValueError:
+                _path = server_info.path.split("@")
             node = {
                 'tag': netquery.get('remarks', tool.genName()+'_vmess'),
                 'type': 'vmess',
@@ -52,7 +46,6 @@ def parse(data):
                         'fingerprint': netquery.get('fp', 'chrome')
                     }
             if (netquery.get('obfs') == 'websocket') or (netquery.get('type') == 'ws'):
-                # matches = re.search(r'\?ed=(\d+)$', netquery.get('path', '/'))
                 node['transport'] = {
                     'type': 'ws',
                     'path': netquery.get('path', '/').rsplit("?ed=", 1)[0],
@@ -60,32 +53,26 @@ def parse(data):
                         'Host': netquery.get('host', '')  # если поля 'obfsParam' нет или разбор не удался, используем поле 'host'
                     }
                 }
-                
-                obfs_param = netquery.get('obfsParam', '')
+
                 try:
-                    obfs_param_json = json.loads(obfs_param)
-                    host_from_obfs_param = obfs_param_json.get('Host', '')
-                    node['transport']['headers']['Host'] = host_from_obfs_param or netquery.get('host', '')
+                    obfs = json.loads(netquery.get("obfsParam", ""))
                 except json.JSONDecodeError:
-                    pass  # при ошибке JSON-декодирования игнорируем исключение
+                    obfs = {}
+                if isinstance(obfs, dict) and obfs.get("Host"):
+                    node["transport"]["headers"]["Host"] = obfs["Host"]
             return node
         else:
             proxy_str = tool.b64Decode(info).decode('utf-8')
-    except Exception:
-        # Битая vmess-строка: без вывода в stdout — причина уже логируется
-        # через parse_content (иначе битые подписки забивают лог base64-мусором).
+    except (ValueError, IndexError, KeyError, AttributeError, TypeError):
         return None
     try:
         item = json.loads(proxy_str)
-    except:
+    except (json.JSONDecodeError, RecursionError):
+        return None
+    if not isinstance(item, dict):
         return None
     content = item.get('ps').strip() if item.get('ps') else tool.genName()+'_vmess'
-    # Из фрагмента берутся ТОЛЬКО метки в квадратных скобках: сам он отброшен
-    # выше, но именно в нём лежат [openai], [openai-best] и прочие признаки,
-    # по которым шаблон отбирает узлы в группы.
-    #
-    # Служебный хвост экспорта ("vmess 000071-ping-11639-stable-96") в тег не
-    # идёт: он дублировал бы имя узла и мешал читать конфиг.
+    # Переносим метки из фрагмента, сохраняя имя из ps.
     if _fragment.strip():
         marks = re.findall(r'(?:\[[^\]]+\])+', _fragment)
         if marks:

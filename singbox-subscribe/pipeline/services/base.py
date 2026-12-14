@@ -1,31 +1,10 @@
-"""Службы: вместо одного прогона — несколько независимых работников.
-
-Прогон pipeline строго последователен: поиск, потом проверка, потом экспорт.
-Каждый шаг ждёт предыдущий, между шагами система простаивает, а свежие
-серверы ждут своей очереди.
-
-Службы устроены иначе. Каждая — отдельный бесконечный цикл с своей
-очередью в базе, и они крутятся ОДНОВРЕМЕННО:
-
-    discovery  --(нашёл серверы)-->  check_queue
-    collector  --(добрал из базы)--->  check_queue
-    checker    --(взял батч)------>  result_queue
-    results    <--(забрал вердикты)-  result_queue  --> запись в servers
-    publisher  <--(раз в N минут)--  servers  --> whitelist/merge/деплой
-
-Ни одна служба не ждёт окончания другой: discovery может докладывать
-серверы в очередь, пока checker уже гоняет батчи, а publisher выгружать
-свежие результаты, не дожидаясь, пока опустеет очередь проверки.
-
-Надзорник (Supervisor) поднимает службы, следит, чтобы упавшая поднялась
-обратно, и гасит их все по Ctrl+C.
-"""
+"""Общий цикл независимых служб с повтором после ошибок и совместной остановкой."""
 
 from __future__ import annotations
 
 import asyncio
 import time
-from typing import TYPE_CHECKING, Any, Awaitable, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from pipeline.logging_setup import get_logger
 
@@ -34,9 +13,7 @@ if TYPE_CHECKING:  # pragma: no cover
 
 LOGGER = get_logger("services")
 
-#: Сколько ждать перед повтором упавшей службы, сек.
-RESTART_DELAY = 5.0
-#: Сколько ждать первой попытки упавшей службы перед повтором, сек (затем x2).
+#: Интервал повтора после ошибок удваивается до BACKOFF_MAX.
 BACKOFF_START = 2.0
 BACKOFF_MAX = 120.0
 #: Сколько ждать завершения служб при остановке, сек.
@@ -44,24 +21,13 @@ GRACE_SECONDS = 20.0
 
 
 class Service:
-    """Одна служба: бесконечный цикл работы с интервалом.
-
-    Включённость службы задаётся один раз: либо конструктором (enabled=),
-    либо настройкой из объекта настроек при создании службы (get_settings().
-    services.<флажок>). Полагаться на os.environ прямо в момент setup()
-    смысла нет: настройки и так собираются в один объект, а читать их по
-    дороге в коде — значит завести ещё одно место, где значение живёт.
-
-    interval=None означает «работать без остановки»: цикл не ждёт паузы
-    между проходами, а служба сама решает, когда ей пора (обычно — когда
-    очередь пуста, см. idle()).
-    """
+    """Периодическая служба. При interval=None паузу после прохода определяет wants_work()."""
 
     #: Имя для логов и отчёта.
     name: str = "service"
     #: Пауза между проходами, сек. None — без остановки.
     interval: float | None = 60.0
-    #: Служба выключена и не запускается.
+    #: Отключённая служба не выполняет проходы.
     enabled: bool = True
 
     def __init__(self, ctx: "PipelineContext") -> None:
@@ -74,7 +40,10 @@ class Service:
         self.last_error: str = ""
 
     async def setup(self) -> None:
-        """Одноразовая подготовка. Ошибка здесь не должна ронять службу."""
+        """Подготовить службу перед проходом."""
+
+    def request_stop(self) -> None:
+        """Передать сигнал остановки длительной операции, если она есть."""
 
     async def run_once(self) -> Any:
         """Один проход работы. Возвращает что угодно для логов."""
@@ -98,7 +67,8 @@ class Service:
         while not stop.is_set():
             try:
                 await self.setup()
-                delay = BACKOFF_START
+                if stop.is_set():
+                    return
             except Exception as exc:  # noqa: BLE001
                 self.errors += 1
                 self.last_error = f"{type(exc).__name__}: {exc}"
@@ -116,6 +86,7 @@ class Service:
                 started = time.monotonic()
                 self.last_started = started
                 result = await self.run_once()
+                delay = BACKOFF_START
                 self.runs += 1
                 self.last_duration = time.monotonic() - started
                 self._log_result(result)
@@ -174,18 +145,16 @@ class Supervisor:
         LOGGER.info("Служб запущено: %d", len(self.services))
 
     async def stop_all(self, *, grace: float = GRACE_SECONDS) -> None:
-        """Гасит службы, дав дописать начатое.
-
-        Отмена задачи не останавливает sing-box и сетевые запросы, уже
-        запущенные в потоке: без паузы на завершение процесс уходил с
-        открытыми каналами subprocess и печатал ошибки в самом конце.
-        """
+        """Даём службам завершить текущие операции до принудительной отмены."""
         LOGGER.info("Останавливаю службы (до %.0f с на завершение)...", grace)
         self.stop.set()
+        for service in self.services:
+            service.request_stop()
         if self._reporter is not None:
             self._reporter.cancel()
+            await asyncio.gather(self._reporter, return_exceptions=True)
         if self._tasks:
-            done, pending = await asyncio.wait(self._tasks, timeout=grace)
+            _, pending = await asyncio.wait(self._tasks, timeout=grace)
             if pending:
                 LOGGER.warning(
                     "Службы не успели завершиться за %.0f с, прерываю: %s",

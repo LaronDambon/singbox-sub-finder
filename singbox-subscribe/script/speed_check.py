@@ -27,13 +27,13 @@ from pathlib import Path
 import requests
 
 from config.settings import get_settings
-from script.logger_utils import get_project_logger
+from pipeline.logging_setup import get_logger
 from script.proxy_probe import probe_lines
 from script.speed_sources import describe as speed_describe
 from script.speed_sources import measure as speed_measure
 from script.speed_sources import resolve_sources
 
-LOGGER = get_project_logger("speed_check")
+LOGGER = get_logger("speed_check")
 
 BROWSER_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -168,12 +168,7 @@ def _drain(resp, *, max_bytes: int, max_seconds: float) -> tuple[int, float]:
 
 
 def _drain_once(resp, *, max_bytes: int, max_seconds: float) -> tuple[bytes, int, float]:
-    """Один проход по телу ответа.
-
-    Возвращает (начало тела для разбора, всего байт, секунды). Раньше тело
-    читалось дважды — сначала немного на проверку признаков блокировки, потом
-    ещё раз на скорость, — и второй проход уже не получал ничего.
-    """
+    """За один проход возвращает начало ответа, объём в байтах и время чтения."""
     started = time.monotonic()
     head = b""
     total = 0
@@ -200,8 +195,6 @@ def probe_server(port: int, cfg: SpeedConfig) -> dict:
         "site_status": None,
         "site_mbps": None,
         "mbps": None,
-        # Раздельно вниз и вверх: у прокси они могут отличаться вдвое,
-        # а раньше замерялось только скачивание.
         "down_mbps": None,
         "up_mbps": None,
         "sources_ok": 0,
@@ -284,8 +277,6 @@ def probe_server(port: int, cfg: SpeedConfig) -> dict:
             except Exception as exc:  # noqa: BLE001
                 result["speed_error"] = _short(exc)
 
-        # Ошибки держим РАЗДЕЛЬНО: «не открылся Gemini» и «не идёт
-        # загрузка» — разные вещи, и раньше вторая молча терялась за первой.
         notes = [n for n in (result["site_error"], result["speed_error"]) if n]
         if not site_ok and not result["blocked"] and not result["site_status"]:
             notes.insert(0, "сайт не открылся")

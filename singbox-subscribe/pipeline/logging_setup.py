@@ -1,35 +1,4 @@
-"""Единое логирование проекта.
-
-Один модуль на весь репозиторий: любая точка кода берёт логгер одной
-строкой —  ```from pipeline.logging_setup import get_logger``` — и получает
-настроенные обработчики без собственных настроек.
-
-Что исправлено по сравнению со старой реализацией (script/logger_utils.py):
-
-  * ОДНА настройка на процесс. Раньше каждый модуль на верхнем уровне дёргал
-    `setup_project_logging()` (main.py, urltest.py, country_check.py ...), и каждый
-    вызов удалял и заново создавал ВСЕ обработчики: уровни сбрасывались,
-    а в конкурентных потоках логи терялись. Здесь настройка идемпотентна:
-    повторный вызов без `force` ничего не меняет.
-  * Нет четырёхкратного дублирования. Раньше одна запись INFO писалась сразу в
-    info.log, warnings.log, fatal.log и debug.log. Теперь главный файл получает
-    всё, что прошло порог, а per-level файлы — ТОЛЬКО свой уровень
-    (ExactLevelFilter). Один и тот же лог больше не хранится четыре раза.
-  * Настраиваемость. Уровни, формат, ротация, количество копий и очистка по
-    возрасту задаются переменными окружения — их читает `get_settings()`
-    (см. config/settings.py, раздел «значения из окружения»).
-  * `LOG_LEVEL` — это ПОРОГ, а не "какой файл смотреть": при LOG_LEVEL=ERROR в
-    логи попадают только ошибки, при LOG_LEVEL=INFO — info и всё более серьёзное.
-  * Защита от "пулемёта": ThrottleFilter гасит тысячи одинаковых сообщений,
-    оставляя первые N и одну сводную строку.
-  * Сторонние библиотеки (urllib3, werkzeug, paramiko ...) приглушены и не
-    подмешиваются в файлы проекта.
-  * Консоль всегда в UTF-8 с errors="replace": эмодзи-флаги стран больше не
-    роняют вывод UnicodeEncodeError.
-
-Форматы файлов настраиваются переменной LOG_FORMAT: ``text`` (по умолчанию) или
-``json`` — построчный JSON, удобно для сбора в Loki/Elastic/Grafana.
-"""
+"""Журналы pipeline, ротация и ограничение повторов."""
 
 from __future__ import annotations
 
@@ -45,10 +14,6 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import IO, Iterator
 
-# Настройки логирования берутся лениво, через get_settings(): этот модуль
-# настраивается ПЕРВЫМ, раньше init_settings() в точке входа, поэтому
-# фиксировать их импортом нельзя — настройки просто ещё не собраны.
-# get_settings() создаёт объект сам, если init_settings() ещё не звали.
 from config.settings import get_settings
 
 # Корневой логгер проекта. Дочерние логгеры берут имя от модуля
@@ -68,11 +33,7 @@ PER_LEVEL_FILES: tuple[tuple[str, int], ...] = (
 NOISY_LOGGERS: tuple[tuple[str, int], ...] = (
     ("urllib3", logging.WARNING),
     ("requests", logging.WARNING),
-    ("paramiko", logging.WARNING),
-    ("scp", logging.WARNING),
     ("charset_normalizer", logging.WARNING),
-    ("werkzeug", logging.WARNING),
-    ("PIL", logging.WARNING),
 )
 
 _lock = threading.RLock()
@@ -341,7 +302,6 @@ def setup_logging(
     retention_days: int | None = None,
     per_level_files: bool | None = None,
     log_format: str | None = None,
-    capture_stdout: bool | None = None,
     force: bool = False,
 ) -> logging.Logger:
     """Настраивает логирование проекта. Идемпотентна.
@@ -378,11 +338,6 @@ def setup_logging(
             if per_level_files is not None else bool(get_settings().log.per_level_files)
         )
         cfg_format = (log_format or get_settings().log.format or "text").lower()
-        cfg_capture = (
-            bool(capture_stdout)
-            if capture_stdout is not None else bool(get_settings().log.capture_stdout)
-        )
-
         # Чистый срез: сначала снимаем старые обработчики, иначе повторные
         # вызовы копили бы дубликаты и логировали в файлы дважды.
         for handler in list(root.handlers):
@@ -430,7 +385,8 @@ def setup_logging(
 
         # --- консоль ----------------------------------------------------------
         _ensure_utf8(sys.stdout)
-        console = logging.StreamHandler(sys.stdout)
+        _ensure_utf8(sys.stderr)
+        console = logging.StreamHandler(sys.stderr)
         console.setLevel(cfg_console)
         console.setFormatter(ConsoleFormatter())
         console.addFilter(throttle)
@@ -458,8 +414,6 @@ def setup_logging(
             logging.getLevelName(cfg_level), logging.getLevelName(cfg_console),
             cfg_dir, cfg_per_level, cfg_format,
         )
-        if cfg_capture:
-            capture_stdout_stderr_to_logger(root, permanent=True)
         return root
 
 
@@ -469,8 +423,6 @@ def get_logger(name: str | None = None) -> logging.Logger:
     ```get_logger(__name__)``` — имя модуля попадает в запись, поэтому видно,
     какой именно модуль написал сообщение.
     """
-    if not _configured:
-        setup_logging()
     root = logging.getLogger(ROOT_LOGGER_NAME)
     if not name or name == ROOT_LOGGER_NAME:
         return root
@@ -487,10 +439,6 @@ def log_throttle_summary(logger: logging.Logger | None = None) -> None:
     throttle = getattr(root, "throttle", None)
     if not isinstance(throttle, ThrottleFilter):
         return
-    # Сводка — чистая диагностика в самом конце прогона. Раньше ошибка
-    # в ней роняла уже завершённую проверку: планировщик видел падение,
-    # хотя все этапы отработали. Считаем это своим багом, но прогон
-    # из-за него валить нельзя.
     try:
         lines = throttle.summary()
     except Exception:  # noqa: BLE001
@@ -501,15 +449,8 @@ def log_throttle_summary(logger: logging.Logger | None = None) -> None:
 
 
 @contextmanager
-def capture_stdout_stderr_to_logger(
-    logger: logging.Logger | None = None, *, permanent: bool = False,
-) -> Iterator[None]:
-    """Заворачивает print()/sys.stderr в логгер.
-
-    Нужно там, где код печатает вместо логирования (сторонние библиотеки,
-    argparse-скрипты). По умолчанию действует только внутри ``with``;
-    ``permanent=True`` перенаправляет поток до конца процесса.
-    """
+def capture_stdout_stderr_to_logger(logger: logging.Logger | None = None) -> Iterator[None]:
+    """Перенаправляет вывод сторонних библиотек на время команды."""
     target = logger or get_logger("stdout")
     original_stdout, original_stderr = sys.stdout, sys.stderr
 
@@ -537,5 +478,4 @@ def capture_stdout_stderr_to_logger(
     try:
         yield
     finally:
-        if not permanent:
-            sys.stdout, sys.stderr = original_stdout, original_stderr
+        sys.stdout, sys.stderr = original_stdout, original_stderr

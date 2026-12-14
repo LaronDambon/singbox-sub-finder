@@ -34,37 +34,26 @@ CLI:
 from __future__ import annotations
 
 import json
-import os
 import re
 import socket
 import subprocess
-import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from pathlib import Path
 from urllib.parse import urlparse
 
 import requests
 
-# ROOT — папка пакета (код). Рабочие файлы (source/, logs/, config/)
-# лежат в корне репозитория: PROJECT_ROOT. Пути в конфиге — от него же.
-ROOT = Path(__file__).resolve().parents[1]
-PROJECT_ROOT = ROOT.parent
-
 from config.settings import get_settings
 
-from script.logger_utils import get_project_logger
+from pipeline.logging_setup import get_logger
 from script.core import release_ports, reserve_ports
 from script.batch_singbox import (
-    build_batch_config, normalize_key, parse_outbound,
+    build_batch_config, parse_outbound,
     ports_ready, start_singbox, stop_singbox,
 )
 
-LOGGER = get_project_logger("country_check")
+LOGGER = get_logger("country_check")
 
-# --- Параметры probing -------------------------------------------------------
-# Таймаут CONNECT одного geo-запроса, сек. Таймаут READ (COUNTRY_CHECK_TIMEOUT)
-# приходит из настроек и читается в точке использования, см. _probe_port.
 PROBE_CONNECT_TIMEOUT = 4.0
 # Ожидание готовности inbound-портов при старте sing-box, сек.
 STARTUP_WAIT_SECONDS = 10.0
@@ -115,12 +104,7 @@ def iso_to_emoji(code: str | None) -> str | None:
 
 
 def country_to_emoji(country_name: str | None) -> str | None:
-    """Эмодзи флага по ISO-коду ИЛИ текстовому названию страны.
-
-    Совместимость со старым API: новые geo-пробы возвращают ISO-код
-    (срабатывает быстрый путь), а для текстовых названий, как и раньше,
-    ищем совпадение в regex_patterns из utils.tool.
-    """
+    """Возвращает эмодзи флага по ISO-коду или названию страны."""
     if not country_name:
         return None
     stripped = country_name.strip()
@@ -137,12 +121,6 @@ def country_to_emoji(country_name: str | None) -> str | None:
     return None
 
 
-# --- Кэш в рамках одного запуска --------------------------------------------
-_country_cache: dict[str, dict | None] = {}
-_cache_lock = threading.Lock()
-
-
-# --- Разбор прокси и сборка батч-конфига -------------------------------------
 # --- Geo-probe через конкретный локальный порт -------------------------------
 def _probe_port(port: int) -> dict:
     """Определяет страну выхода через локальный порт-прокси одного outbound'а."""
@@ -214,8 +192,8 @@ def _run_batch(items: list[tuple[str, int]], results: dict[str, dict],
     for e, p in zip(active, ports):
         e["port"] = p
 
-    config = build_batch_config(active, ROOT / str(get_settings().paths.countrytest_template))
-    config_path = PROJECT_ROOT / "source" / "tests" / f"country_batch_{items[0][1]}_{len(items)}.json"
+    config = build_batch_config(active, get_settings().paths.countrytest_template)
+    config_path = get_settings().paths.sing_box_output_dir / f"country_batch_{items[0][1]}_{len(items)}.json"
     proc = start_singbox(config, config_path)
 
     started_ok = False
@@ -277,26 +255,7 @@ def batch_country_check(proxy_lines: list[str], *, concurrency: int | None = Non
     concurrency = max(1, int(concurrency))
 
     results: dict[str, dict] = {}
-    pending: list[str] = []
-    seen_keys: set[str] = set()
-
-    with _cache_lock:
-        for raw in proxy_lines:
-            line = str(raw).strip()
-            if not line:
-                continue
-            key = normalize_key(line)
-            if key in _country_cache:
-                cached = _country_cache[key]
-                if cached is not None:
-                    results[line] = dict(cached)
-                else:
-                    results[line] = {"country": None, "country_code": None, "emoji": None,
-                                     "server_name": None, "latency_ms": None,
-                                     "error": "нет результата (кэш запуска)"}
-                continue
-            seen_keys.add(key)
-            pending.append(line)
+    pending = list(dict.fromkeys(line for raw in proxy_lines if (line := str(raw).strip())))
 
     if not pending:
         return results
@@ -312,14 +271,6 @@ def batch_country_check(proxy_lines: list[str], *, concurrency: int | None = Non
         batch_started = time.monotonic()
         _run_batch(chunk, results, concurrency)
         LOGGER.info("Country batch %d/%d завершён за %.2fs", bi + 1, total_batches, time.monotonic() - batch_started)
-
-    # Наполняем кэш успешными результатами.
-    with _cache_lock:
-        for line in pending:
-            res = results.get(line)
-            key = normalize_key(line)
-            if res and res.get("country"):
-                _country_cache[key] = dict(res)
 
     return results
 

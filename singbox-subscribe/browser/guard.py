@@ -48,9 +48,7 @@ PATTERNS = (
 
 
 def repo_root() -> Path | None:
-    """Корень репозитория. Нужен, потому что git отдаёт пути от него,
-    а не от текущей папки: запуск из подпапки раньше делал проверку слепой —
-    файл не находился, и хук молча пропускал cookies в коммит."""
+    """Git возвращает пути относительно корня репозитория."""
     out = subprocess.run(
         ["git", "rev-parse", "--show-toplevel"],
         capture_output=True, text=True, check=False,

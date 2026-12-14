@@ -1,7 +1,6 @@
 # Установка и запуск
 
-Установка — обычная: клонируем репозиторий и ставим зависимости. Всё живёт в
-**одной папке**, никаких установщиков и системных каталогов.
+Для обновления установки с корневым `config.yaml` сначала прочитайте [порядок переноса](#перенос-старой-установки).
 
 ## Что нужно
 
@@ -35,13 +34,6 @@ python -m venv .venv
 pip install -r requirements.txt
 ```
 
-Если активация окружения запрещена политикой выполнения:
-
-```powershell
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
-.\.venv\Scripts\Activate.ps1
-```
-
 Либо вообще без активации — просто зовите интерпретатор из окружения напрямую:
 
 ```powershell
@@ -66,70 +58,45 @@ sudo apt install python3-venv python3-pip     # Debian / Ubuntu
 sudo dnf install python3-pip                  # Fedora
 ```
 
-## Конфигурация
+## Перенос старой установки
 
-Создать `config.yaml` со всеми настройками и комментариями:
+1. Остановите старую службу и все процессы, которые пишут в базу. Сохраните резервную копию всей установки вместе со скрытыми файлами и каталогом `source/`. До переноса сохраните старую рабочую копию без `git pull`.
+2. Установите новую версию в отдельный каталог и установите зависимости. Оставьте каталог данных новой версии несозданным. Если планируете использовать `SINGBOX_USER_DIR`, задайте его до миграции и затем передайте службе то же значение.
+3. Из корня новой версии выполните команду переноса, указав корень старой установки.
 
-```bash
-cd singbox-subscribe
-python -m pipeline config init
+```sh
+python start.py migrate --from /path/to/old-installation
+python start.py config show
+python start.py preflight
 ```
 
-Файл появится в корне репозитория. Запускать команду не обязательно:
-умолчания в схеме уже рабочие, и программа стартует без конфига. Но с файлом
-видно, что и где настраивается.
+В PowerShell используйте, например, `python start.py migrate --from "D:\Apps\Old installation"`. Если прежние данные уже лежат в корне новой версии, подойдёт `python start.py migrate`.
 
-Секреты (токены и ключи) лежат **отдельно**, в `.env` — этот файл в
-`.gitignore` и не коммитится:
+Перенос копирует `.env`, `config/`, `source/`, `output/`, `logs/`, пользовательские чекеры и JSON-шаблоны пакета. Настройки записываются в новый YAML без исходных комментариев. Копия базы проходит `PRAGMA integrity_check`. Программа сохраняет исходные файлы и отказывается заменять существующий каталог назначения.
 
-```bash
-cp .env.example .env
+Проверьте пути к нестандартным ресурсам. База вне переносимых каталогов остаётся на прежнем месте. Новая конфигурация ссылается на неё по абсолютному пути. Сделайте отдельную копию внешней базы и укажите её в `paths.servers_db_file`, если нужна независимая проверка или возможность отката.
+
+4. Сверьте выбранные чекеры, подписки, шаблоны, назначения публикации и путь к БД. Команда `python start.py status` открывает указанную БД и может обновить схему. После проверки переключите рабочую папку и интерпретатор [службы](autostart.md). Сохраните исходную копию до проверки первого цикла.
+
+## Чистая установка
+
+```sh
+python start.py config init
 ```
 
-Дальше впишите в него то, что нужно именно вам:
+Отредактируйте `user/config/subs/urls.json`. Поддерживаются массив адресов и объект с числовыми ключами. В `user/config.yaml` выберите чекеры и параметры запуска. Для сервисов с ключами и для GitHub используйте `user/.env` по [образцу](../.env.example). Подробнее о путях и переменных см. [конфигурацию](config.md).
 
-```
-GH_DEPLOY_TOKEN=...      # только для деплоя в GitHub
-GH_READ_TOKEN=...        # read-only токен, вшивается в ссылки
-GEMINI_API_KEY=...       # для api_service
-OPENROUTER_API_KEY=...   # для api_service
-```
+## Обновление после переноса
 
-Обычные настройки в `.env` не пишутся — только секреты. Всё остальное
-живёт в `config.yaml`.
+При стандартной раскладке каталог `user/` исключён из Git. Перед обновлением остановите службу и сделайте резервную копию данных. В активном виртуальном окружении выполните следующие команды.
 
-## Структура
-
-Всё лежит в одной папке — и код, и ваши файлы:
-
-```
-singbox-sub-finder/
-  start.py, requirements.txt       точка входа и зависимости
-  config.yaml                      настройки (создаётся командой выше)
-  .env                             секреты (в .gitignore)
-  config/subs/urls.json            список ссылок на подписки
-  config/templates/*.json          шаблоны конфигурации для деплоя
-  config/reachability_targets.json цели проверки reachability
-  source/servers.db                центральная база
-  source/whitelist.txt, merge.txt  выгрузки
-  source/downloaded/               скачанные подписки
-  logs/                            логи
-  output/                          результат локального деплоя
-  singbox-subscribe/               ПАКЕТ: код
+```sh
+git pull --ff-only
+python -m pip install -r requirements.txt
+python start.py preflight
 ```
 
-Пути в `config.yaml` пишутся **относительно корня репозитория** —
-`config/templates`, а не `singbox-subscribe/config/templates`.
-
-## Обновление
-
-```bash
-git pull
-.venv/bin/pip install -r requirements.txt        # Windows: .\.venv\Scripts\pip.exe
-```
-
-Ваши файлы при этом не трогаются: `config.yaml`, `.env`, `source/`,
-`logs/` и `config/` — это данные, а не код.
+Обновление кода сохраняет пользовательские шаблоны. Сравнить свои настройки с текущей схемой можно командой `python start.py config export`.
 
 ## Браузер для проверки сервисов
 
@@ -144,36 +111,12 @@ Chromium нужен только чекеру `browser_service`, а он тяж�
 На Linux без графической оболочки дополнительно нужны системные библиотеки
 (`playwright install-deps chromium`, спросит пароль sudo).
 
-## Проверка готовности
-
-Перед первым запуском стоит посмотреть, что настроено, а что нет:
-
-```bash
-python singbox-subscribe/preflight.py
-```
-
 ## Запуск
 
-По умолчанию основной запуск — `start.py`, который поднимает API и, при
-необходимости, планировщик для `main.py`.
-
-```bash
-python start.py
+```sh
+python start.py preflight          # проверка готовности
+python start.py run --no-export    # один цикл без публикации
+python start.py                    # запуск по расписанию
 ```
 
-Одноразовый режим (поиск серверов -> очередь -> проверка -> экспорт):
-
-```bash
-python singbox-subscribe/main.py
-```
-
-Полезные ключи:
-
-```bash
-python singbox-subscribe/main.py --checkers url_probe,country   # выбрать алгоритмы
-python singbox-subscribe/main.py --no-discovery                 # только проверка и экспорт
-python singbox-subscribe/main.py --interval 1800                # цикл каждые 30 минут
-python singbox-subscribe/main.py --json                         # отчёт в JSON
-```
-
-Управление ядром — в разделе [Ядро pipeline](pipeline.md).
+`python start.py --strict` запускает цикл только при успешной проверке готовности. Команды pipeline описаны в [руководстве](pipeline.md).

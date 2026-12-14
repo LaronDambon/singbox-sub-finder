@@ -1,13 +1,6 @@
 # Автозапуск (Linux)
 
-- Для непрерывной работы можно добавить системный unit (systemd) или cron, который запускает `start.py`.
-
-Пример systemd unit (создайте `/etc/systemd/system/singbox-sub-finder.service`):
-
-```bash
-sudo nano /etc/systemd/system/singbox-subscribe.service
-```
-Вставьте следующее, и ОБЯЗАТЕЛЬНО замените USER на свой.
+Создайте `/etc/systemd/system/singbox-sub-finder.service`. Замените `USER` и пути в примере. Если вы перенесли данные во внешний каталог, укажите тот же абсолютный путь в секции `[Service]` через `Environment=SINGBOX_USER_DIR=/путь/к/данным`. Для стандартного `user/` переменная не нужна. Служба должна иметь доступ на запись к своим данным.
 
 ```ini
 [Unit]

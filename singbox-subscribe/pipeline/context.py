@@ -1,21 +1,8 @@
-"""Контекст pipeline — общий «ящик» для всех этапов.
-
-Один объект создаётся в ``main.py` и проходит через все этапы: чекеры получают
-из него базу, настройки и логгер, а движок — список чекеров и счётчики.
-
-Все настройки приходят из окружения (config/settings.py), но любое значение можно
-переопределить прямо в коде:
-
-    PipelineContext(settings={"checkers": "url_probe", "batch_size": 50})
-
-Атрибуты доступны и как ``ctx.settings.batch_size``, и как
-``ctx.setting("batch_size", 100)``, и как обычный словарь ``ctx.settings["..."]`.
-"""
+"""Настройки и ресурсы одного запуска pipeline."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from pipeline.logging_setup import get_logger
@@ -26,7 +13,7 @@ if TYPE_CHECKING:  # pragma: no cover
 
 
 class Settings(dict):
-    """Словарь настроек с доступом через точку и через чтение окружения."""
+    """Словарь настроек с доступом через точку и по ключу."""
 
     def __getattr__(self, name: str) -> Any:
         try:
@@ -44,43 +31,29 @@ class Settings(dict):
 
 
 def default_settings() -> Settings:
-    """Настройки pipeline, собранные из объекта настроек (config/settings).
-
-    Источник значений — объект Settings, который main.py создаёт один раз.
-    Раньше здесь был from config import env и 25 обращений к константам,
-    то есть значения читались на уровне модуля и не поддавались перекрытию.
-    """
+    """Публичные пути YAML и сокращения, используемые этапами."""
+    from config.config import BY_PATH
     from config.settings import get_settings
 
-    return Settings(
-        # файлы
-        urls_file=get_settings().paths.urls_file,
-        merge_file=get_settings().paths.merge_file,
-        whitelist_file=get_settings().paths.whitelist_file,
-        blacklist_file=get_settings().paths.blacklist_file,
-        # проверка
-        checkers=get_settings().pipeline.checkers,
-        batch_size=get_settings().pipeline.batch_size,
-        check_workers=get_settings().pipeline.check_workers,
-        check_timeout=get_settings().pipeline.check_timeout,
-        enrich_timeout=get_settings().pipeline.enrich_timeout,
-        batch_startup=get_settings().pipeline.batch_startup,
-        max_attempts=get_settings().pipeline.max_attempts,
-        max_retries=get_settings().pipeline.max_retries,
-        queue_persist=get_settings().pipeline.queue_persist,
-        # Сколько ждать опустошения очереди перед остановкой проверки.
-        # 0 — ждать сколько нужно: деплой не должен обрывать проверку.
-        drain_timeout=get_settings().pipeline.drain_timeout,
-        # поиск
-        discovery=get_settings().pipeline.discovery,
-        discovery_concurrency=get_settings().pipeline.discovery_concurrency,
-        # экспорт
-        export_lists=get_settings().pipeline.export_lists,
-        write_merge=get_settings().pipeline.write_merge,
-        # sing-box
-        singbox_path=Path(get_settings().paths.sing_box_path),
-        global_tag=get_settings().reach.global_tag,
+    settings = get_settings()
+    values = Settings(settings.as_dict())
+    for path, value in list(values.items()):
+        field = BY_PATH[path]
+        values[field.short] = value
+        if field.group in {"pipeline", "paths"}:
+            values[field.key] = value
+    values.update(
+        checkers=settings.singbox.enabled_checkers,
+        check_workers=settings.singbox.check_workers,
+        batch_size=settings.url_probe.batch_size,
+        batch_startup=settings.url_probe.batch_startup,
+        check_timeout=settings.url_probe.timeout,
+        max_attempts=settings.url_probe.max_attempts,
+        max_retries=settings.url_probe.max_retries,
+        singbox_path=settings.singbox.path,
+        global_tag=settings.reachability.global_tag,
     )
+    return values
 
 
 @dataclass

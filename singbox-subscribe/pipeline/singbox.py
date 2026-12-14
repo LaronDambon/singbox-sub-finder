@@ -1,24 +1,7 @@
-"""Запуск одного батча sing-box с живым чтением вывода.
+"""Запуск одного батча с независимыми конфигурацией, тегами и портом.
 
-Отличие от прежнего ``script.core.generate_debug_configs_with_singbox``:
-
-  * **результат не ждёт конца запуска.** Строки вывода читаются по мере
-    появления и сразу разбираются службой 2 (``pipeline.collector``). Если
-    батч убили по таймауту, всё, что sing-box успел напечатать, уже сохранено:
-    серверы, ответившие до дедлайна, попадут в базу, а молчавшие вернутся
-    в очередь как непроверенные.
-
-  * **у каждого батча свой тег на сервер.** Тег вида ``000012`` не содержит
-    ни пробелов, ни эмодзи, поэтому строку вывода sing-box можно разобрать
-    однозначно и вернуть серверу ровно его результат.
-
-  * **у каждого батча свой конфиг и свой порт.** Никакого общего
-    ``merged_config.json` и никакой фиксированной ``SING_BOX_PORT`` —
-    поэтому батчи действительно идут параллельно.
-
-  * **сбой конфигурации отделён от «серверы не отвечают».** Если sing-box упал
-    на разборе конфига, это ``BatchOutcome.CONFIG_ERROR` — батч делится
-    пополам, чтобы найти кривую строку.
+Коллектор читает вывод по мере поступления, сохраняя ответы до таймаута.
+Ошибки конфигурации регистрируются отдельно от недоступности серверов.
 """
 
 from __future__ import annotations
@@ -96,58 +79,47 @@ def build_batch_config(lines: list[str], *, tag_prefix: str,
     """
     from script import core as core_mod
 
-    # script.core разбирает ссылки через глобальное состояние providers —
-    # ставим пустой и возвращаем как было. chdir(ROOT) больше НЕ делается:
-    # пути к шаблону и парсерам передаются абсолютными, а разбор строк с
-    # локальной схемой диск не трогает. chdir — это состояние процесса,
-    # и два потока (event loop и executor чекеров), делающие его каждый
-    # на свою строку, могли оставить процесс в чужом каталоге.
-    previous_providers = core_mod.providers
-    try:
-        core_mod.providers = {"exclude_protocol": "", "subscribes": []}
-        core_mod.init_parsers()
-        template = core_mod.load_template(template_path)
+    core_mod.init_parsers()
+    template = core_mod.load_template(template_path)
 
-        nodes: list[dict] = []
-        tag_to_line: dict[str, str] = {}
-        unparsable: list[str] = []
-        errors: list[str] = []
+    nodes: list[dict] = []
+    tag_to_line: dict[str, str] = {}
+    unparsable: list[str] = []
+    errors: list[str] = []
 
-        for raw in lines:
-            try:
-                parsed = core_mod.get_nodes(raw)
-            except Exception as exc:  # noqa: BLE001 — кривая строка не должна ронять батч
-                errors.append(f"{type(exc).__name__}: {exc}")
-                parsed = None
-            if not parsed:
+    for raw in lines:
+        try:
+            parsed = core_mod.get_nodes(raw)
+        except Exception as exc:  # noqa: BLE001 — кривая строка не должна ронять батч
+            errors.append(f"{type(exc).__name__}: {exc}")
+            parsed = None
+        if not parsed:
+            unparsable.append(raw)
+            continue
+        # Тег ставим на каждый узел строки: у одной ссылки бывает
+        # несколько прокси, и каждому нужен свой результат.
+        for node in parsed:
+            if not isinstance(node, dict):
                 unparsable.append(raw)
                 continue
-            # Тег ставим на каждый узел строки: у одной ссылки бывает
-            # несколько прокси, и каждому нужен свой результат.
-            for node in parsed:
-                if not isinstance(node, dict):
-                    unparsable.append(raw)
-                    continue
-                tag = f"{tag_prefix}{len(tag_to_line):06d}"
-                node["tag"] = tag
-                tag_to_line[tag] = raw
-                nodes.append(node)
+            tag = f"{tag_prefix}{len(tag_to_line):06d}"
+            node["tag"] = tag
+            tag_to_line[tag] = raw
+            nodes.append(node)
 
-        # Разбились почти ВСЕ строки, причём с исключениями — значит сломан
-        # сам разбор, а не серверы. Такое ни в коем случае нельзя отправлять в
-        # чёрный список: иначе один неудачный запуск выписывает всю базу.
-        if len(lines) > 1 and len(errors) >= len(lines) * 0.9:
-            raise ConfigBuildError(
-                f"разбор ссылок сломан ({len(errors)} из {len(lines)}): {errors[0][:160]}"
-            )
+    # Разбились почти ВСЕ строки, причём с исключениями — значит сломан
+    # сам разбор, а не серверы. Такое ни в коем случае нельзя отправлять в
+    # чёрный список: иначе один неудачный запуск выписывает всю базу.
+    if len(lines) > 1 and len(errors) >= len(lines) * 0.9:
+        raise ConfigBuildError(
+            f"разбор ссылок сломан ({len(errors)} из {len(lines)}): {errors[0][:160]}"
+        )
 
-        if not nodes:
-            raise ConfigBuildError("ни одну строку не удалось превратить в outbound")
+    if not nodes:
+        raise ConfigBuildError("ни одну строку не удалось превратить в outbound")
 
-        config = core_mod.build_singbox_config_from_nodes(template, nodes)
-        return BatchConfig(config=config, tag_to_line=tag_to_line, unparsable=unparsable)
-    finally:
-        core_mod.providers = previous_providers
+    config = core_mod.build_singbox_config_from_nodes(template, nodes)
+    return BatchConfig(config=config, tag_to_line=tag_to_line, unparsable=unparsable)
 
 
 def apply_port(config: dict, port: int) -> dict:
@@ -584,8 +556,3 @@ def _archive_if_needed(report: BatchReport, *, capture: AnomalyCapture,
             "Батч %d: сохранён в logs/%s/%s (конфиг, вывод, meta.json)",
             report.index, "singbox", ident,
         )
-
-
-def _unlink(path: Path) -> None:
-    with contextlib.suppress(OSError):
-        path.unlink()

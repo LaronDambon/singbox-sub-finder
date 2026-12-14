@@ -2,12 +2,6 @@ from utils import tool
 import re
 from urllib.parse import urlparse, parse_qs, unquote
 
-# Ключ WireGuard — 32 байта в base64 = 44 знака (43 без паддинга).
-# Мусор в поле ключа роняет sing-box целиком, убивая весь батч:
-# FATAL create service: initialize endpoint[N]: invalid private_key
-_KEY_RE = re.compile(r'^[A-Za-z0-9+/]{43}=?$')
-
-
 def is_wg_key(value) -> bool:
     """Похоже ли значение на настоящий ключ WireGuard (curve25519, base64)."""
     if not isinstance(value, str):
@@ -15,7 +9,7 @@ def is_wg_key(value) -> bool:
     candidate = value.strip().replace(' ', '+')
     try:
         raw = tool.b64Decode(candidate)
-    except Exception:
+    except ValueError:
         return False
     return len(raw) == 32
 

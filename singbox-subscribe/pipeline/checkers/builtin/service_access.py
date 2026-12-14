@@ -1,32 +1,4 @@
-"""Чекер доступности сервисов: claude.ai, gemini.google.com и другие.
-
-Чекер-ДОПОЛНЕНИЕ (decides_availability=False): он не решает, жив ли
-прокси, а выясняет, пускает ли его ВЫХОДНОЙ IP в конкретные сервисы.
-Результат — вердикты ok/ban, которые уходят в таблицу service_bans
-(ключ — пара exit_ip + service), а в строку сервера добавляются тэги
-[claude] / [gemini], если сервис ОТКРЫТ.
-
-Зачем отдельный чекер, а не разовая проверка. Проверка сервиса стоит
-полноценного HTTPS-запроса на каждый живой прокси, поэтому её незачем
-повторять для всех подряд: сначала отрабатывают решающий url_probe (кто
-вообще жив), затем reachability (кто вообще выходит в сеть), и только
-потом этот чекер — по живым. Порядок обеспечивает реестр чекеров.
-
-Бан сервисом выдаётся на выходной IP, а не на прокси: у разных конфигов
-одного VPN выход общий. Знание «этот IP забанен gemini» позволяет
-пропустить проверку всех конфигов с тем же выходом — именно поэтому
-вердикты складываются в service_bans, а не только в тэги.
-
-Настройки (.env):
-
-    SERVICE_CHECK_ENABLED=true          # включить чекер
-    SERVICE_CHECK_MIN_STABLE=0          # проверять серверы со stable >= порога
-    SERVICE_CHECK_CONCURRENCY=8         # потоков на батч
-    SERVICE_CHECK_TAG_OPEN=service      # префикс тэга открытого сервиса
-
-Правила самих сервисов (URL, сигнатуры заглушек) — в
-config/service_checks.json, править код для нового сервиса не нужно.
-"""
+"""Проверка доступности сервисов по правилам из paths.service_checks_file."""
 
 from __future__ import annotations
 
@@ -42,7 +14,7 @@ class ServiceAccessChecker(Checker):
     """Проверка доступа к сервисам (claude, gemini, ...) по правилам из конфига."""
 
     name = "service_access"
-    description = "Доступ к сервисам (claude/gemini) -> баны в service_bans + тэги [name]"
+    description = "Проверка сервисов по HTTP с записью вердиктов в server_tags"
     decides_availability = False
     #: Проверяем только живые серверы: мёртвому прокси сервис недоступен
     #: по определению, и тратить на него запрос незачем.
@@ -146,7 +118,7 @@ class ServiceAccessChecker(Checker):
         try:
             checked = await run_exclusive(
                 batch_service_check, sorted(lines),
-                concurrency=self.concurrency, record=True,
+                concurrency=self.concurrency, record=True, store=ctx.db.store,
             )
         except Exception as exc:  # noqa: BLE001 — чекер не должен ронять прогон
             LOGGER.error("Проверка сервисов не удалась: %s", exc)
@@ -167,22 +139,9 @@ class ServiceAccessChecker(Checker):
                 opened += 1
                 LOGGER.info("Service access [%s]: %s (exit %s)",
                             ",".join(tags), line[:70], res.get("exit_ip") or "?")
-            # ВАЖНО: метку [gemini] здесь НЕ ставим.
-            #
-            # HTTP-проверка не видит заглушку: она рендерится клиентски после
-            # входа. Проверено на живых серверах — этот чекер выдавал
-            # «55/98 с доступом», а браузерная проверка тех же адресов
-            # показывала заглушку почти везде. Метка от него попадала в конфиг
-            # и давала серверы, которые у клиента не работают.
-            #
-            # Вердикты (ok/ban) по-прежнему пишутся в service_bans внутри
-            # batch_service_check — эта таблица полезна для отчётов. Но
-            # СОБСТВЕННО МЕТКУ ставит только browser_service, который ходит
-            # настоящим браузером из-под сессии.
+            # Профиль браузерной проверки принадлежит browser_service.
             outcomes[line] = CheckOutcome(
                 ok=None,
-                # Ни одной метки и никакого снятия: чекер только собирает
-                # вердикты в service_bans, а профиль сервера не трогает.
                 capabilities="",
                 detail=res.get("error"),
             )

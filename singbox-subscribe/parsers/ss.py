@@ -54,14 +54,14 @@ def parse(data):
         if param.find('&', param.find('v2ray-plugin')) > -1:
             try:
                 plugin = tool.b64Decode(param[param.find('v2ray-plugin')+13:param.find('&', param.find('v2ray-plugin'))]).decode('utf-8')
-            except:
+            except ValueError:
                 plugin = urllib.parse.unquote(param[param.find('v2ray-plugin')+15:param.find('&', param.find('v2ray-plugin'))])
                 pairs = [pair.split('=') for pair in plugin.split(';') if '=' in pair and pair.count('=') == 1]
                 plugin = str({key: value for key, value in pairs})
         else:
             try:
                 plugin = tool.b64Decode(param[param.find('v2ray-plugin')+13:]).decode('utf-8')
-            except:
+            except ValueError:
                 plugin = urllib.parse.unquote(param[param.find('v2ray-plugin')+15:])
                 pairs = [pair.split('=') for pair in plugin.split(';') if '=' in pair and pair.count('=') == 1]
                 plugin = str({key: value for key, value in pairs})
@@ -95,10 +95,10 @@ def parse(data):
             node['multiplex']['min_streams'] = int(smux_dict['min-streams'])
         if smux_dict.get('padding') == 'True':
             node['multiplex']['padding'] = True
-    try: #fuck
+    try:
         param = param.split('?')[0]
         matcher = tool.b64Decode(param) # сохраняем '/' и проверяем, можно ли декодировать
-    except:
+    except ValueError:
         param = param.split('/')[0].split('?')[0] # если декодирование не удалось, значит '/' не является содержимым base64
     if param.find('@') > -1:
         matcher = re.match(r'(.*?)@(.*):(.*)', param)
@@ -115,7 +115,7 @@ def parse(data):
               node['password'] = matcher.group(2)
           else:
               return None
-        except:
+        except ValueError:
           matcher = re.match(r'(.*?):(.*)', param)
           if matcher:
               node['method'] = matcher.group(1)

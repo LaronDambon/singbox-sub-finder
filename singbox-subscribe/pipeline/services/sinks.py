@@ -15,6 +15,7 @@ from __future__ import annotations
 from typing import Any, Sequence
 
 from pipeline.logging_setup import get_logger
+from utils.identity import normalize_proxy_key
 
 LOGGER = get_logger("sinks")
 
@@ -37,11 +38,9 @@ class DirectSink:
         if unparsable:
             await self.db.blacklist_unparsable(list(unparsable))
         if items:
-            from pipeline.database import _key_of
-
             # Строки, ушедшие на повтор, закрывать как сделанные нельзя —
             # они уже стоят в очереди заново, иначе повтор пропадёт.
-            skip = {_key_of(line) for line in retry}
+            skip = {normalize_proxy_key(line) for line in retry}
             await self.db.complete_batch(list(items), skip_keys=skip)
 
 

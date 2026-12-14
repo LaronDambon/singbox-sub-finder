@@ -1,22 +1,8 @@
-"""Этап экспорта: приводим файлы и внешние системы в соответствие с базой.
-
-После того как очередь проверки опустела, база — единственный источник правды.
-Этот этап:
-
-  * исключает из ротации умерших (``purge_dead``);
-  * экспортирует ``whitelist.txt`` (пинговавшиеся в последней проверке)
-    — для внешних потребителей;
-  * при DEPLOY_ENABLED=1 — собирает конфиг и отправляет в GitHub.
-
-``blacklist.txt`` и ``merge.txt`` больше НЕ выгружаются: и то, и другое —
-файловая проекция базы, которую никто из кода не читает. Чёрный список
-остаётся в базе (колонка ``excluded`` + ``blacklist_unparsable()`` — на неё
-опираются повторы, «щит» и purge), а пул проверки берётся из базы
-(``check_pool()``/``check_queue``), а не из промежуточного файла.
-"""
+"""Исключение умерших серверов, выгрузка whitelist и публикация по блокам deploy."""
 
 from __future__ import annotations
 
+import asyncio
 import re
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -27,11 +13,11 @@ from pipeline.logging_setup import get_logger
 if TYPE_CHECKING:  # pragma: no cover
     from pipeline.context import PipelineContext
     from pipeline.database import Database
+    from script.server_store import ServerStore
 
 LOGGER = get_logger("stages.export")
 
-#: Токен вшивается прямо в URL скачивания конфига. Писать такой URL в лог
-#: нельзя: логи уезжают в архивы, а токен — живой секрет.
+# Убираем учётные данные из URL перед передачей отчёта в CLI.
 _TOKEN_IN_URL = re.compile(r"(https?://)[^/@]+(?=@)")
 
 
@@ -49,24 +35,13 @@ class ExportStage:
         self.ctx = ctx
 
     async def run(self, db: "Database", *, deploy: bool | None = None) -> dict:
-        """Обновляет списки и, по решению, публикует конфиг.
-
-        deploy=None -> берётся глобальная настройка DEPLOY_ENABLED.
-        Служба публикации передаёт его явно: выгрузка по расписанию и
-        выгрузка по кнопке — разные вещи, и режим служб по умолчанию
-        деплой выключает.
-        """
-        result: dict = {"purged": 0, "whitelist": 0, "deploy": None}
-        # deploy — список блоков; пустой список = деплой выключен.
-        blocks = getattr(get_settings().deploy, "blocks", None) or []
-        want_deploy = bool(blocks) if deploy is None else bool(deploy)
-
-        # --- умершие выпадают из ротации ------------------------------------
-        result["purged"] = await db.purge_dead(get_settings().core.purge_stable_below)
+        """Публикует заданные блоки, если вызывающая служба разрешает деплой."""
+        result: dict = {"ok": True, "error": None, "whitelist": 0, "deploy": None}
+        settings = get_settings()
+        blocks = settings.deploy.blocks or []
+        result["purged"] = await db.purge_dead(settings.core.purge_stable_below)
         LOGGER.info("Из проверки исключено серверов: %d", result["purged"])
 
-        # --- whitelist: единственная файловая выгрузка ------------------------
-        # blacklist.txt и merge.txt не пишутся: их состояние живёт в базе.
         if self.ctx.setting("export_lists", True):
             result["whitelist"] = await db.export_whitelist(
                 Path(self.ctx.setting("whitelist_file")),
@@ -74,26 +49,47 @@ class ExportStage:
             )
             LOGGER.info("Экспорт из базы: whitelist %d", result["whitelist"])
 
-        # --- деплой конфига в GitHub ----------------------------------------
-        if want_deploy:
-            result["deploy"] = await self.ctx.run_sync(self._deploy)
+        if blocks and deploy is not False:
+            publication = await self._run_deploy(blocks, db.store)
+            result["deploy"] = publication
+            if not publication.get("ok"):
+                result["ok"] = False
+                result["error"] = publication.get("error") or "Ошибка публикации"
         return result
 
+    async def _run_deploy(self, blocks: list[dict], store: ServerStore):
+        """Лимит ожидания конвейера. Поток завершится по собственным HTTP-таймаутам."""
+        try:
+            limit = float(self.ctx.setting("deploy_timeout", 0) or 0)
+        except (TypeError, ValueError):
+            limit = 0.0
+        try:
+            work = self.ctx.run_sync(self._deploy, blocks, store)
+            if limit > 0:
+                return await asyncio.wait_for(work, timeout=limit)
+            return await work
+        except asyncio.TimeoutError:
+            LOGGER.error(
+                "Деплой не уложился в %.0f с — экспорт завершается без него; "
+                "поток деплоя доработает в фоне", limit,
+            )
+            return {"ok": False, "error": "deploy timeout", "results": []}
+        except Exception as exc:  # noqa: BLE001 — деплой не должен ронять экспорт
+            LOGGER.exception("Деплой упал")
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "results": []}
+
     @staticmethod
-    def _deploy():
-        """Публикация по списку блоков deploy. Ошибки не поднимаются."""
+    def _deploy(blocks: list[dict], store: ServerStore):
+        """Выполняет блоки в потоке с тем же хранилищем, что и весь конвейер."""
         from deploy_config import run_deploy
 
-        res = run_deploy(silent=True)
-        if not res.get("results"):
-            LOGGER.info("Деплой выключен: deploy.blocks пуст")
-            return None
+        res = run_deploy(blocks, store=store, silent=True)
         for item in res.get("results") or []:
             if not isinstance(item, dict):
                 continue
             if item.get("ok"):
                 LOGGER.info("Деплой [%s] выполнен: %s",
-                            item.get("name"), item.get("repo") or item.get("dir"))
+                            item.get("name"), item.get("repo") or item.get("dir") or item.get("path"))
             else:
                 LOGGER.warning("Деплой [%s] не выполнен: %s",
                                item.get("name"), item.get("error"))

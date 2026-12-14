@@ -19,19 +19,15 @@ def parse(data):
     server_info = urlparse(info)
     try:
         netloc = tool.b64Decode(server_info.netloc).decode('utf-8')
-    except:
+    except ValueError:
         netloc = server_info.netloc
 
     _netloc = netloc.rsplit("@", 1)
     if len(_netloc) < 2:
         return None
 
-    try:
-        _netloc_parts = _netloc[1].rsplit(":", 1)
-    except:
-        return None
-
-    if _netloc_parts[1].isdigit():
+    _netloc_parts = _netloc[1].rsplit(":", 1)
+    if len(_netloc_parts) == 2 and _netloc_parts[1].isdigit():
         server = re.sub(r"\[|\]", "", _netloc_parts[0])
         server_port = int(_netloc_parts[1])
     else:

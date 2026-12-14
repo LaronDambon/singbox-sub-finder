@@ -1,57 +1,30 @@
-"""Базовые типы для проверяющих алгоритмов.
-
-Смысл этого файла — чтобы свой алгоритм проверки серверов писался на
-«несложном уровне python». Ниже — весь контракт, который нужно знать.
-
-Минимальный чекер выглядит так:
-
-    from pipeline.checkers import Checker, CheckOutcome, CheckResult, get_logger
-
-    class MyChecker(Checker):
-        name = "my_checker"          # как включать в singbox.enabled_checkers
-        description = "Моя проверка"
-        decides_availability = True  # этот чекер решает, жив ли сервер
-
-        async def check(self, ctx):
-            log = get_logger(__name__)
-            outcomes = {}
-            for line in ctx.lines:
-                alive, ping = await ctx.run_sync(my_probe, line)
-                outcomes[line] = CheckOutcome(ok=alive, ping_ms=ping)
-            return CheckResult(outcomes)
-
-Файл с этим классом достаточно положить в
-``pipeline/checkers/custom/`` — он подхватится автоматически (папка
-настраивается переменной PIPELINE_CUSTOM_CHECKERS_DIR).
-
-Ключевая идея разделения:
-  * ``decides_availability = True`` — чекер решает, ЖИВ ли сервер (пинг/доступность).
-    Итог: ok=True/False попадает в базу как available.
-  * ``decides_availability = False`` — чекер только ДОПОЛНЯЕТ результат
-    (страна, тэги достижимости). Поле ``ok`` в его CheckOutcome игнорируется,
-    зато ``country``/``capabilities`` переносятся в базу.
-"""
+"""Контракт чекера. Описание и автономный пример — в docs/checkers.md."""
 
 from __future__ import annotations
 
 import asyncio
+import inspect
+import logging
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Sequence
+from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
-from pipeline.logging_setup import get_logger
+from pipeline.logging_setup import ROOT_LOGGER_NAME
 
-if TYPE_CHECKING:  # pragma: no cover - только для подсказок типов
+if TYPE_CHECKING:
     from pipeline.context import PipelineContext
+
+
+class CheckerError(ValueError):
+    """Ошибка выбора чекера или нарушение контракта плагина."""
 
 
 @dataclass(slots=True)
 class CheckOutcome:
     """Результат проверки одной строки прокси.
 
-    ``ok=None`` означает «чекер не решает, жив ли сервер» — так работают
-    чекеры-дополнения (страна, достижимость целей).
+    ``ok=None`` означает отсутствие вердикта, в том числе у дополнений.
     """
 
     ok: bool | None = None
@@ -60,29 +33,10 @@ class CheckOutcome:
     capabilities: str | None = None
     detail: str | None = None
     data: dict[str, Any] = field(default_factory=dict)
-    #: Теги-ОПИСАНИЯ сервера (провайдер, город, датацентр), через запятую.
-    #: Пишутся в server_tags с kind="geo" и НЕ участвуют в отборе сервисов:
-    #: профиль сервисов живёт в capabilities (kind="service").
+    # Описательные теги через запятую, отдельно от меток сервисов.
     extra_tags: str = ""
-    #: Способ записи тегов в базу:
-    #:
-    #:   * "join"  — дописать к тому, что уже есть;
-    #:   * "reset" — ЗАТЕРЕТЬ профиль и записать только своё.
-    #:
-    #: Сброс делает ПЕРВЫЙ чекер, ответивший по этому серверу в проходе.
-    #: Профиль сервера описывает ОДИН проход, а не сумму всех прогонов за
-    #: историю: чекер, идущий ниже по порядку (api_service, browser_service,
-    #: speed), видит метку прохода и только ДОПИСЫВАЕТ свои теги.
-    #:
-    #: Раньше здесь лежали capabilities_replace (списки имён, которые чекер
-    #: вытесняет) и capabilities_clear (снять эти имена). Списки разошлись с
-    #: реальностью: у каждой категории был свой набор, никто не мог сказать,
-    #: чей тег сейчас в базе, и мусор вроде тега, снятого у всех серверов,
-    #: оставался висеть навсегда.
+    # Режим и метка прохода для совместимости с существующими чекерами.
     capabilities_write: str = "join"
-    #: Метка прохода. Заполняется чекером, когда он пишет профиль СБРОСОМ:
-    #: эта метка уезжает в базу вместе с профилем, и по ней следующие
-    #: чекеры прохода понимают, что профиль уже не пустой.
     pass_mark: str = ""
 
 
@@ -109,7 +63,6 @@ class CheckResult:
         for line, outcome in other.outcomes.items():
             current = self.outcomes.get(line)
             if current is None:
-                # Чекер-дополнение пришёл раньше решающего: сохраняем как есть.
                 self.outcomes[line] = outcome
                 continue
             if outcome.ok is not None and current.ok is None:
@@ -121,18 +74,14 @@ class CheckResult:
             if outcome.capabilities:
                 current.capabilities = outcome.capabilities
             if outcome.extra_tags:
-                # Теги-описания складываются: ISP от одного источника и город
-                # от другого должны оба остаться.
+                # Сохраняем порядок тегов из разных источников.
                 merged = [
                     t.strip()
                     for t in (current.extra_tags + "," + outcome.extra_tags).split(",")
                     if t.strip()
                 ]
                 current.extra_tags = ",".join(dict.fromkeys(merged))
-            # Сброс сильнее дописывания: если один чекер по этой строке
-            # объявил сброс, профиль обязан быть переписан, а не склеен.
-            # Метка прохода едет вместе со сбросом: по ней база понимает,
-            # что профиль этого прохода уже записан.
+            # Запрос на сброс профиля сохраняется при дальнейших объединениях.
             if outcome.capabilities_write == "reset":
                 current.capabilities_write = "reset"
             if outcome.pass_mark:
@@ -170,14 +119,8 @@ class CheckContext:
         self.total_batches = total_batches
         self.settings = dict(settings or {})
         self.db = db
-        self.logger = logger or get_logger("checker")
-        #: Метка текущего прохода: чекер-дополнение объявляет её в
-        #: CheckOutcome.pass_mark, когда пишет профиль СБРОСОМ (первым по
-        #: этому серверу в проходе).
+        self.logger = logger or logging.getLogger(f"{ROOT_LOGGER_NAME}.checker")
         self.pass_mark = str(pass_mark or "")
-        # Карты «строка прокси -> данные из базы». Нужны чекерам, которые
-        # отбирают серверы по stable или по тэгам: без них приходилось бы
-        # ходить в базу на каждую строку.
         self._stable = dict(stable_by_line or {})
         self._capabilities = dict(capabilities_by_line or {})
 
@@ -191,17 +134,8 @@ class CheckContext:
 
     @staticmethod
     async def run_sync(func, *args, **kwargs):
-        """Запускает блокирующую функцию в потоке, не блокируя event loop.
-
-        Нужно для urllib/requests/subprocess — почти весь существующий код
-        проверки синхронный.
-        """
-        loop = asyncio.get_running_loop()
-        if kwargs:
-            from functools import partial
-
-            func = partial(func, **kwargs)
-        return await loop.run_in_executor(None, func, *args)
+        """Для блокирующей функции. Её собственный таймаут задаёт вызывающий."""
+        return await asyncio.to_thread(func, *args, **kwargs)
 
     def __repr__(self) -> str:  # pragma: no cover - удобство отладки
         return (
@@ -216,7 +150,7 @@ class Checker(ABC):
     Обязателен только метод ``check``; остальное имеет разумные умолчания.
     """
 
-    #: Имя чекера — как его включать в PIPELINE_CHECKERS.
+    #: Уникальное имя для singbox.enabled_checkers.
     name: str = "checker"
     #: Что делает — попадает в ``pipeline checkers`` (CLI).
     description: str = ""
@@ -225,7 +159,7 @@ class Checker(ABC):
     decides_availability: bool = False
     #: True — чекер можно запускать, даже если основной уже отметил сервер мёртвым.
     run_on_dead: bool = False
-    #: True — результат чекера не влияет на stable/available.
+    #: Описательный флаг для CLI. За вердикт отвечает decides_availability.
     read_only: bool = False
 
     @abstractmethod
@@ -249,6 +183,41 @@ class Checker(ABC):
         return f"<Checker {self.name}>"
 
 
+async def run_checker(checker: Checker, ctx: CheckContext) -> CheckResult:
+    """Проверить ответ до объединения результатов и записи батча в БД."""
+    lines = set(ctx.lines)
+    result = await checker.check(ctx)
+    name = checker.name
+    if not isinstance(result, CheckResult):
+        raise CheckerError(f"{name}.check() должен вернуть CheckResult")
+    if not isinstance(result.outcomes, dict) or not isinstance(result.summary, str):
+        raise CheckerError(f"{name}: ожидаются outcomes (dict) и summary (str)")
+    if not isinstance(result.unparsable, list) or any(
+        not isinstance(line, str) or line not in lines for line in result.unparsable
+    ):
+        raise CheckerError(f"{name}: unparsable должен содержать только строки батча")
+    if result.unparsable and not checker.decides_availability:
+        raise CheckerError(f"{name}: дополнение не может исключать строки через unparsable")
+    for line, outcome in result.outcomes.items():
+        if line not in lines:
+            raise CheckerError(f"{name}: в outcomes есть строка вне батча")
+        if not isinstance(outcome, CheckOutcome):
+            raise CheckerError(f"{name}: каждое значение outcomes должно быть CheckOutcome")
+        if outcome.ok is not None and (not isinstance(outcome.ok, bool) or not checker.decides_availability):
+            raise CheckerError(f"{name}: ok=True/False допустим только у решающего чекера")
+        if outcome.ping_ms is not None and type(outcome.ping_ms) is not int:
+            raise CheckerError(f"{name}: ping_ms должен быть int или None")
+        if not isinstance(outcome.data, dict) or outcome.capabilities_write not in ("join", "reset"):
+            raise CheckerError(f"{name}: ожидаются data (dict) и capabilities_write (join/reset)")
+        for field_name in ("country", "capabilities", "detail", "extra_tags", "pass_mark"):
+            value = getattr(outcome, field_name)
+            if value is None and field_name in ("country", "capabilities", "detail"):
+                continue
+            if not isinstance(value, str):
+                raise CheckerError(f"{name}: {field_name} должно быть строкой")
+    return result
+
+
 class FunctionChecker(Checker):
     """Чекер из одной функции — для совсем простых случаев.
 
@@ -261,7 +230,7 @@ class FunctionChecker(Checker):
     ```
 
     ``fn`` может быть обычной функцией или async-функцией. Она вызывается для
-    каждой строки; результат — ``CheckOutcome` или кортеж ``(ok, ping_ms)``.
+    каждой строки и возвращает ``CheckOutcome``, ``bool`` или ``(ok, ping_ms)``.
     """
 
     def __init__(self, name: str, fn, *, description: str = "",
@@ -284,11 +253,10 @@ class FunctionChecker(Checker):
             async with semaphore:
                 try:
                     value = self.fn(line)
-                    if asyncio.iscoroutine(value):
+                    if inspect.isawaitable(value):
                         value = await value
-                except Exception as exc:  # noqa: BLE001 — чекер не должен ронять прогон
-                    return CheckOutcome(ok=False if self.decides_availability else None,
-                                        detail=f"{type(exc).__name__}: {exc}")
+                except Exception as exc:  # Ошибка функции не является отрицательным вердиктом.
+                    return CheckOutcome(detail=f"{type(exc).__name__}: {exc}")
                 if isinstance(value, CheckOutcome):
                     return value
                 if isinstance(value, tuple):
@@ -311,14 +279,13 @@ def discover_checker_files(*directories: Path | str) -> list[Path]:
         if not base.is_dir():
             continue
         for path in sorted(base.rglob("*.py")):
-            if path.name.startswith("_"):
+            if any(part.startswith(("_", ".")) for part in path.relative_to(base).parts):
                 continue
-            if "__pycache__" in path.parts:
-                continue
-            found.append(path)
+            if path.is_file():
+                found.append(path)
     return found
 
 
 def available_lines(ctx: CheckContext, outcomes: dict[str, CheckOutcome]) -> list[str]:
-    """Утилита для чекеров-дополнений: строки, признанные живыми."""
+    """Строки без отрицательного вердикта, включая ещё не проверенные."""
     return [line for line in ctx.lines if (outcomes.get(line) or CheckOutcome()).ok is not False]

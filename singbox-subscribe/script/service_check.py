@@ -1,26 +1,7 @@
-"""Проверка доступности сервисов по правилам (service check).
+"""HTTP-проверка по правилам paths.service_checks_file.
 
-По аналогии с reachability_check: один процесс sing-box на батч прокси
-(N mixed-inbound на 127.0.0.1, каждый жёстко привязан к своему outbound),
-параллельные HTTP-запросы через локальные порты. Но вместо профиля целей
-здесь каждый СЕРВИС проверяется по своим ПРАВИЛАМ из
-config/service_checks.json, и выносится вердикт:
-
-  ok      - сервис отвечает приложением (открывается с этого exit-IP);
-  ban     - сервис явно отказал в доступе по региону;
-  unknown - не удалось определить (не совпало ни одно правило, сеть/ошибка).
-
-Результат по паре (exit-IP, сервис) пишется в таблицу service_bans базы
-servers.db: exit_ip, service, ban (1/0/NULL), плюс текст причины и время.
-
-Зачем пара (exit-IP, сервис), а не (прокси, сервис): у разных прокси бывает
-общий выходной IP (один VPN-сервер, несколько конфигов) — бан выдаётся по IP,
-и знание «этот IP забанен gemini» позволяет отсеять все конфиги с тем же
-выходом, не проверяя каждый заново.
-
-Как добавить новый сервис: запись в config/service_checks.json (см. комментарий
-в файле). Код здесь знает только механику HTTP и общий формат правил — сами
-сигнатуры (страницы-заглушки, редиректы) живут целиком в конфиге.
+В server_tags сохраняются однозначные вердикты по паре (метка, ключ сервера).
+Неопределённый результат не заменяет предыдущий вердикт.
 
 CLI:
   python -m script.service_check '<proxy_line>'
@@ -37,14 +18,9 @@ from pathlib import Path
 
 import requests
 
-# ROOT — папка пакета (код). Рабочие файлы (source/, logs/, config/)
-# лежат в корне репозитория: PROJECT_ROOT. Пути в конфиге — от него же.
-ROOT = Path(__file__).resolve().parents[1]
-PROJECT_ROOT = ROOT.parent
-
 from config.settings import get_settings
 
-from script.logger_utils import get_project_logger
+from pipeline.logging_setup import get_logger
 from script.core import release_ports, reserve_ports
 from script.batch_singbox import (
     build_batch_config, normalize_key, parse_outbound,
@@ -52,7 +28,7 @@ from script.batch_singbox import (
 )
 from script.server_store import ServerStore
 
-LOGGER = get_project_logger("service_check")
+LOGGER = get_logger("service_check")
 
 # Ожидание готовности inbound-портов при старте sing-box, сек.
 STARTUP_WAIT_SECONDS = 10.0
@@ -70,7 +46,7 @@ def load_services(path: str | Path | None = None) -> dict:
 
     Поля каждого сервиса подставляются из defaults, если не заданы.
     """
-    path = Path(path) if path else ROOT / "config" / "service_checks.json"
+    path = Path(path) if path else get_settings().paths.service_checks_file
     if not path.exists():
         raise FileNotFoundError(f"Файл правил сервисов не найден: {path}")
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -99,12 +75,7 @@ def load_services(path: str | Path | None = None) -> dict:
 
 # --- Пул из базы и пропуск забаненных -----------------------------------------
 def _banned_keys_per_service(store: ServerStore | None = None) -> dict[str, set[str]]:
-    """Карта {service: {proxy_key}} — прокси, уже забаненные этим сервисом.
-
-    Читается из service_bans. Используется ПЕРЕД проверкой: чтобы «не гонять
-    мусор», не тратить inbound-порт и запрос на прокси, который этим сервисом
-    уже отвергнут.
-    """
+    """Ключи с актуальным отказом по каждому сервису."""
     store = store or ServerStore(get_settings().paths.servers_db_file)
     out: dict[str, set[str]] = {}
     for service in load_services()["services"]:
@@ -262,9 +233,6 @@ def _probe_service(port: int, service: dict) -> dict:
         "error": None,
     }
     try:
-        # Таймауты раздельные: connect — короткий (до узла), read — по бюджету
-        # сервиса. Раньше ОДНО число шло и туда, и туда, поэтому медленный, но
-        # живой сервер (TTFB до 17.7 с у gemini) отваливался по таймауту.
         resp = requests.get(
             service["url"], proxies=proxies,
             timeout=(connect_ms / 1000.0, timeout_ms / 1000.0),
@@ -338,9 +306,9 @@ def _run_batch(items: list[tuple[str, int]], results: dict[str, dict],
     for e, p in zip(active, ports):
         e["port"] = p
 
-    template = ROOT / "config" / "countrytest_template.json"
+    template = get_settings().paths.countrytest_template
     config = build_batch_config(active, template)
-    config_path = PROJECT_ROOT / "source" / "tests" / (
+    config_path = get_settings().paths.sing_box_output_dir / (
         f"service_batch_{items[0][1]}_{len(items)}.json"
     )
     proc = start_singbox(config, config_path)
@@ -444,7 +412,7 @@ def batch_service_check(proxy_lines: list[str], *,
                         concurrency: int = 8,
                         batch_size: int = MAX_BATCH_INBOUNDS,
                         config_path: str | Path | None = None,
-                        record: bool = True,
+                        record: bool = True, store: ServerStore | None = None,
                         banned_keys: dict[str, set[str]] | None = None) -> dict[str, dict]:
     """Проверяет список прокси по правилам сервисов.
 
@@ -452,7 +420,7 @@ def batch_service_check(proxy_lines: list[str], *,
         name: {status, final_url, verdict, reason, error}},
         "exit_ip": str|None}}.
 
-    record=True: вердикты ok/ban пишутся в service_bans с exit-IP прокси.
+    record=True сохраняет вердикты в переданной базе или в базе из настроек.
     banned_keys: {service: {proxy_key}} — пары, которые НЕ проверяются
     (прокси уже забанен этим сервисом). None = без пропуска.
     """
@@ -472,18 +440,15 @@ def batch_service_check(proxy_lines: list[str], *,
                    concurrency=concurrency, banned_keys=banned_keys)
 
     if record and results:
-        _record_verdicts(results, defaults)
+        if store is None:
+            store = ServerStore(get_settings().paths.servers_db_file)
+        _record_verdicts(results, store)
 
     return results
 
 
-def _record_verdicts(results: dict[str, dict], defaults: dict) -> None:
-    """Пишет вердикты ok/ban в service_bans c exit-IP.
-
-    unknown не пишется: нет смысла засорять таблицу неопределёнными
-    ответами — при следующей проверке пара будет опрошена снова.
-    """
-    store = ServerStore(get_settings().paths.servers_db_file)
+def _record_verdicts(results: dict[str, dict], store: ServerStore) -> None:
+    """Записывает только полученные от сервиса вердикты ok/ban."""
     rows = []
     for line, res in results.items():
         if res.get("error"):
@@ -497,20 +462,13 @@ def _record_verdicts(results: dict[str, dict], defaults: dict) -> None:
             if verdict not in (VERDICT_OK, VERDICT_BAN):
                 continue
             rows.append({
-                "exit_ip": exit_ip,
                 "service": name,
-                "ban": 1 if verdict == VERDICT_BAN else 0,
-                "reason": entry.get("reason") or "",
+                "verdict": verdict,
                 "proxy_key": normalize_key(line),
             })
     if rows:
-        written = store.record_service_bans(rows)
-        LOGGER.info("Service check: записано %d вердиктов в service_bans", written)
-
-
-def banned_ips(service: str) -> set[str]:
-    """Exit-IP, забаненные данным сервисом (по последним записям)."""
-    return ServerStore(get_settings().paths.servers_db_file).banned_ips(service)
+        written = store.record_verdicts(rows)
+        LOGGER.info("Service check: записано %d вердиктов в server_tags", written)
 
 
 # --- CLI ------------------------------------------------------------------------
@@ -526,7 +484,7 @@ def _cmd_pool() -> int:
     if not lines:
         print("Пул пуст (или все прокси уже забанены всеми сервисами).")
         return 0
-    results = batch_service_check(lines)
+    results = batch_service_check(lines, store=store)
     for line, res in results.items():
         short = line[:70] + ("..." if len(line) > 70 else "")
         if res.get("error"):
@@ -553,16 +511,14 @@ def _cmd_status() -> int:
         if not r:
             print(f"  {name}: нет данных (не проверялся)")
             continue
-        print(f"  {name}: ok={r['ok_ips']} IPs, {r['ok_proxies']} прокси; "
-              f"banned={r['banned_ips']} IPs; unknown={r['unknown']}; "
+        print(f"  {name}: ok={r['ok']}, отказов={r['failed']}, "
               f"последняя проверка: {r['last_checked']}")
         # для каждого сервиса: список прокси с ok
         rows = store.service_working_rows(name)
         if rows:
             print(f"    Работающие прокси для {name}: {len(rows)}")
             for row in rows[:20]:
-                print(f"      [{row['exit_ip']}] stable={row['stable']} "
-                      f"ping={row['ping_ms']}ms  {row['line'][:70]}")
+                print(f"      stable={row['stable']} ping={row['ping_ms']}ms")
             if len(rows) > 20:
                 print(f"      ... и ещё {len(rows) - 20}")
     return 0

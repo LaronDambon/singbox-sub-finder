@@ -5,8 +5,10 @@ import re
 import string
 import urllib.parse
 
-import requests
-from pathlib import Path
+
+_PROTOCOL_ALIASES = {
+    "hy2": "hysteria2", "wireguard": "wg", "http2": "http", "socks5": "socks",
+}
 
 
 def extract_proxy_host(raw_line: str) -> str | None:
@@ -25,9 +27,10 @@ def extract_proxy_host(raw_line: str) -> str | None:
                 payload += '=' * (4 - padding)
             decoded = base64.b64decode(payload, validate=False)
             obj = json.loads(decoded.decode('utf-8', errors='ignore') or '{}')
-            return obj.get('add') or obj.get('addr') or obj.get('server')
-        except Exception:
-            pass
+            if isinstance(obj, dict):
+                return obj.get('add') or obj.get('addr') or obj.get('server')
+        except (ValueError, RecursionError):
+            pass  # При ошибке декодирования пробуем обычный URI.
 
     if lower.startswith('ssr://'):
         try:
@@ -36,15 +39,13 @@ def extract_proxy_host(raw_line: str) -> str | None:
             if padding:
                 payload += '=' * (4 - padding)
             decoded = base64.urlsafe_b64decode(payload).decode('utf-8', errors='ignore')
-            host = decoded.split(':', 1)[0]
-            return host
-        except Exception:
-            pass
+            return decoded.split(":", 1)[0]
+        except ValueError:
+            pass  # Встречаются и строки без base64.
 
     try:
-        parsed = urllib.parse.urlsplit(line)
-        return parsed.hostname
-    except Exception:
+        return urllib.parse.urlsplit(line).hostname
+    except ValueError:
         return None
 
 
@@ -383,7 +384,7 @@ def extract_proxy_name(raw_line: str) -> str | None:
             obj = json.loads(decoded.decode('utf-8', errors='ignore') or '{}')
             name = (obj.get('ps') or obj.get('remarks') or '').strip()
             return name or None
-        except Exception:
+        except (AttributeError, ValueError, RecursionError):
             return None
 
     if '#' in line:
@@ -420,10 +421,7 @@ def _protocol_of_line(line: str) -> str | None:
     if not m:
         return None
     proto = m.group(1).lower()
-    # Схема и название протокола в sing-box совпадают не всегда.
-    aliases = {"hy2": "hysteria2", "wireguard": "wg", "http2": "http",
-               "socks5": "socks"}
-    return aliases.get(proto, proto)
+    return _PROTOCOL_ALIASES.get(proto, proto)
 
 
 def set_country_in_name(raw_line: str, emoji: str) -> str:
@@ -441,15 +439,7 @@ def set_country_in_name(raw_line: str, emoji: str) -> str:
     if not line:
         return line
 
-    # Имя пересобирается в читаемый вид "🇸🇪 trojan 000040-...": подписки
-    # отдают "[🇨🇦][openproxylist.com] vmess-CA" или
-    # "[🇺🇸] [vm-no-ws] [261106-150245.944]" — с доменом источника и
-    # отметкой времени. Флаг страны при этом уже известен из колонки
-    # country, поэтому передаём его в rename как готовую страну.
-    #
-    # Работает и БЕЗ emoji: страна может быть ещё не определена (чекер
-    # country не гонялся), но привести имя в порядок нужно всё равно —
-    # раньше пустая колонка country оставляла в конфиге сырые имена.
+    # Приводим подпись к общему формату, даже если страна ещё неизвестна.
     node_type = _protocol_of_line(line)
 
     if line.lower().startswith('vmess://'):
@@ -476,7 +466,7 @@ def set_country_in_name(raw_line: str, emoji: str) -> str:
                 json.dumps(obj, ensure_ascii=False).encode('utf-8')
             ).decode('ascii')
             return 'vmess://' + blob + (sep + tail if sep else '')
-        except Exception:
+        except (AttributeError, ValueError, RecursionError):
             return line
 
     if '#' in line:
@@ -489,82 +479,37 @@ def set_country_in_name(raw_line: str, emoji: str) -> str:
     return f"{line}#{rename(emoji, node_type, emoji)}".rstrip()
 
 
-def b64Decode(str):
-    str = urllib.parse.unquote(str.strip())
-    str += (len(str)%4)*'='
-    return base64.urlsafe_b64decode(str)
+def b64Decode(value):
+    value = urllib.parse.unquote(value.strip())
+    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
 
-def readFile(path):
-    file = open(path,'rb')
-    content = file.read()
-    file.close()
-    return content
 
 def noblankLine(data):
-    lines = data.splitlines()
-    newdata = ''
-    for index in range(len(lines)):
-        line = lines[index]
-        t = line.strip()
-        if len(t)>0:
-            newdata += t
-            if index+1<len(lines):
-                newdata += '\n'
-    return newdata
+    return "\n".join(line.strip() for line in data.splitlines() if line.strip())
 
 
 def genName(length=8):
-    name = ''
-    for i in range(length):
-        name += random.choice(string.ascii_letters+string.digits)
-    return name
+    return "".join(random.choice(string.ascii_letters + string.digits) for _ in range(length))
 
 
 def get_protocol(s):
-    try:
-        m = re.search(r'^(.+?)://', s)
-    except Exception as e:
+    if not isinstance(s, str):
         return None
-    if m:
-        if m.group(1) == 'hy2':
-            s = re.sub(r'^(.+?)://', 'hysteria2://', s)
-            m = re.search(r'^(.+?)://', s)
-        if m.group(1) == 'wireguard':
-            s = re.sub(r'^(.+?)://', 'wg://', s)
-            m = re.search(r'^(.+?)://', s)
-        if m.group(1) == 'http2':
-            s = re.sub(r'^(.+?)://', 'http://', s)
-            m = re.search(r'^(.+?)://', s)
-        if m.group(1) == 'socks5':
-            s = re.sub(r'^(.+?)://', 'socks://', s)
-            m = re.search(r'^(.+?)://', s)
-        return m.group(1)
-
-
-def proDuplicateNodeName(nodes):
-    names = []
-    for key in nodes.keys():
-        nodelist = nodes[key]
-        for node in nodelist:
-            index = 2
-            s = node['tag']
-            while node['tag'] in names:
-                node['tag'] = s + ' ' + str(index)
-                index += 1
-            names.append(node['tag'])
+    match = re.match(r"^(.+?)://", s)
+    if not match:
+        return None
+    proto = match.group(1)
+    return _PROTOCOL_ALIASES.get(proto, proto)
 
 
 def getResponse(url, custom_user_agent=None):
-    response = None
+    import requests
+
     headers = {
         'User-Agent': custom_user_agent if custom_user_agent else 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.5 Safari/605.1.15'
-        #'User-Agent': 'clash.meta'
     }
     try:
-        response = requests.get(url,headers=headers,timeout=5000)
-        if response.status_code==200:
-            return response
-        else:
-            return None
-    except:
+        response = requests.get(url, headers=headers, timeout=5000)
+    except requests.RequestException:
         return None
+    return response if response.status_code == 200 else None

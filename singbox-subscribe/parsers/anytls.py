@@ -13,7 +13,7 @@ def parse(data):
         'tag': unquote(server_info.fragment) or tool.genName()+'_anytls',
         'type': 'anytls',
         'server': re.sub(r"\[|\]", "", server_info.netloc.split("@")[-1].rsplit(":", 1)[0]),
-        'server_port': int((server_info.netloc.rsplit(":", 1)[1]).split(",", 1)[0]), #fuck all
+        'server_port': int((server_info.netloc.rsplit(":", 1)[1]).split(",", 1)[0]),
         'password': netquery['auth'] if netquery.get('auth') else server_info.netloc.split("@")[0].rsplit(":", 1)[-1],
         'tls': {
             'enabled': True,

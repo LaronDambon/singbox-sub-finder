@@ -1,24 +1,7 @@
-"""Доступ всех узлов pipeline к центральной базе.
+"""Асинхронный доступ к ServerStore и очередям проверок и результатов.
 
-Обёртка над ``script.server_store.ServerStore`` (там живёт логика stable и
-«щита» от удаления — её не дублируем), к которой добавлены:
-
-  * таблица ``check_queue`` — ОЧЕРЕДЬ ПРОВЕРКИ. Она в базе, а не в памяти,
-    поэтому переживает перезапуск, её видно через CLI и HTTP API, и её можно
-    пополнять из разных этапов;
-  * асинхронные методы: обычный ``await db.xxx()``. SQLite — синхронный, поэтому
-    запросы уходят в пул потоков и не блокируют event loop; запись дополнительно
-    сериализуется замком, чтобы параллельные батчи не ловили SQLITE_BUSY.
-
-Кто что делает с базой:
-
-  * поиск (discovery) — ``upsert_lines()` + ``enqueue()`: расширяет базу новыми
-    серверами из ссылок и ставит их в очередь;
-  * проверка (check) — ``refill_from_pool()` забирает живой пул из базы по
-    фильтрам stable, ``claim_batch()` раздаёт батчи воркерам, ``record_results()`
-    перезаписывает базу по результатам тестов;
-  * экспорт — ``export_whitelist()`` — единственная файловая выгрузка:
-    ``blacklist.txt``/``merge.txt`` не пишутся, их состояние живёт в базе.
+Обе очереди хранятся в выбранной SQLite-базе и переживают перезапуск.
+Запросы идут через пул потоков, операции записи сериализуются внутри Database.
 """
 
 from __future__ import annotations
@@ -35,15 +18,10 @@ from typing import Any, Iterable, Sequence
 
 from config.settings import get_settings
 from pipeline.logging_setup import get_logger
+from utils.identity import normalize_proxy_key
 
 LOGGER = get_logger("database")
 
-
-def _key_of(raw: str) -> str:
-    """Ключ строки прокси — так же, как в самой очереди."""
-    from script.downloader import normalize_proxy_key
-
-    return normalize_proxy_key(raw)
 
 QUEUE_PENDING = "pending"
 QUEUE_IN_PROGRESS = "in_progress"
@@ -175,41 +153,6 @@ class QueueStats:
         }
 
 
-def read_queue_stats(db_path: str | Path | None = None) -> QueueStats:
-    """Счётчики очереди одним коротким соединением.
-
-    Для синхронных потребителей (HTTP API, CLI), где ради одного SELECT не
-    нужно поднимать пул потоков. Если таблицы очереди ещё нет (база ещё не
-    открывалась ядром) — возвращаются нули, а не ошибка.
-    """
-    path = Path(db_path or get_settings().paths.servers_db_file)
-    stats = QueueStats()
-    if not path.exists():
-        return stats
-    conn = sqlite3.connect(path, timeout=5.0)
-    try:
-        conn.row_factory = sqlite3.Row
-        rows = conn.execute(
-            "SELECT status, COUNT(*) AS n FROM check_queue GROUP BY status"
-        ).fetchall()
-    except sqlite3.OperationalError:
-        return stats
-    finally:
-        conn.close()
-
-    counters = {
-        QUEUE_PENDING: "pending",
-        QUEUE_IN_PROGRESS: "in_progress",
-        QUEUE_DONE: "done",
-        QUEUE_FAILED: "failed",
-    }
-    for row in rows:
-        field_name = counters.get(row["status"])
-        if field_name:
-            setattr(stats, field_name, row["n"])
-    return stats
-
-
 class Database:
     """Асинхронная обёртка над центральной базой и очередью проверки."""
 
@@ -241,12 +184,8 @@ class Database:
 
     # ------------------------------------------------------------------ util
     def _ensure_queue_schema(self) -> None:
-        """Создаёт обе очереди и их индексы — один раз на процесс.
-
-        Раньше схема result_queue выполнялась заново в КАЖДОЙ операции с ней;
-        это лишний DDL-разбор и лишняя блокировка схемы каждые 2 секунды.
-        """
-        with self._store._connect() as conn:  # noqa: SLF001 — свой же класс обёртки
+        """Создаёт очереди и индексы при инициализации хранилища."""
+        with self._store.connection() as conn:
             conn.executescript(QUEUE_SCHEMA)
             conn.executescript(RESULT_QUEUE_TABLE)
             conn.executescript(RESULT_QUEUE_INDEX)
@@ -298,80 +237,17 @@ class Database:
             self._store.begin_capabilities_pass, pass_mark, keys=keys,
         )
 
-    async def capabilities_map(self, lines) -> dict[str, str]:
-        """Строка прокси -> её метки через запятую (только service).
-
-        Нужно браузерному циклу: чекер отбирает кандидатов по меткам через
-        CheckContext.capabilities_of, а карту ему никто не передавал — из-за
-        этого все кандидаты отсеивались как «без метки».
-        """
-        from script.downloader import normalize_proxy_key
-
-        pairs = {}
-        for raw in lines or []:
-            text = str(raw).strip()
-            if not text:
-                continue
-            key = normalize_proxy_key(text)
-            if key:
-                pairs[key] = text
-        if not pairs:
-            return {}
-        keys = list(pairs)
-        out: dict[str, list[str]] = {k: [] for k in keys}
-        with self._store._connect() as conn:
-            for start in range(0, len(keys), 500):
-                chunk = keys[start:start + 500]
-                placeholders = ",".join("?" for _ in chunk)
-                for row in conn.execute(
-                    f"SELECT key, tag FROM server_tags WHERE kind = 'service' "
-                    f"AND key IN ({placeholders})", chunk,
-                ):
-                    out.setdefault(str(row["key"]), []).append(str(row["tag"]))
-        return {pairs[k]: ",".join(sorted(v)) for k, v in out.items()}
+    async def capabilities_map(self, lines: Iterable[str]) -> dict[str, str]:
+        """Сервисные метки по исходным строкам текущего батча."""
+        return await self._run(self._store.capabilities_for_lines, list(lines))
 
     async def lines_with_tags(self, tags, *, limit: int | None = None,
                               only_available: bool = True,
                               exclude_banned_service: str | None = None) -> list[str]:
-        """Строки серверов, у которых есть любая из меток.
-
-        Нужно браузерной проверке: она идёт СВОИМ циклом и сама выбирает,
-        кого взять следующим, не дожидаясь батча основного конвейера.
-        """
-        names = [str(t) for t in (tags or []) if str(t).strip()]
-        if not names:
-            # Пустой список меток = ВСЕ живые серверы. Нужно браузерной
-            # проверке, когда ей разрешено смотреть шире одной метки.
-            query = ("SELECT s.line FROM servers s "
-                     "WHERE s.line != '' AND s.excluded = 0")
-            params: list = []
-        else:
-            placeholders = ",".join("?" for _ in names)
-            query = (
-                "SELECT DISTINCT s.line FROM servers s "
-                "JOIN server_tags t ON t.key = s.key "
-                f"WHERE t.tag IN ({placeholders}) AND s.line != '' AND s.excluded = 0"
-            )
-            params = list(names)
-        if only_available:
-            query += " AND s.available = 1"
-        if exclude_banned_service:
-            # Отказы по этой метке не предлагаем до истечения TTL: иначе они
-            # снова и снова попадали в порцию, чекер их отсеивал, и цикл
-            # писал «нет серверов с меткой», хотя кандидаты есть.
-            from script.server_store import _now_shifted
-
-            ttl = float(getattr(self._store, "VERDICT_TTL_HOURS", 6.0) or 6.0)
-            query += (" AND s.key NOT IN (SELECT key FROM server_tags "
-                      "WHERE tag = ? AND passed = 0 AND checked_at >= ?)")
-            params.extend([str(exclude_banned_service), _now_shifted(hours=-ttl)])
-        query += " ORDER BY s.stable DESC, s.ping_ms IS NULL, s.ping_ms ASC, s.key ASC"
-        if limit:
-            query += " LIMIT ?"
-            params.append(int(limit))
-        with self._store._connect() as conn:
-            rows = conn.execute(query, params).fetchall()
-        return [str(r["line"]) for r in rows]
+        return await self._run(
+            self._store.lines_with_tags, tags, limit=limit, only_available=only_available,
+            exclude_banned_service=exclude_banned_service,
+        )
 
     async def bad_keys(self) -> set[str]:
         """Ключи уже забаненных строк (см. ServerStore.bad_keys)."""
@@ -384,8 +260,6 @@ class Database:
     # ------------------------------------------------------- очередь
     async def enqueue(self, lines: Iterable[str], *, source: str = SOURCE_POOL) -> int:
         """Ставит серверы в очередь проверки. Повторная постановка обновляет line."""
-        from script.downloader import normalize_proxy_key
-
         now = _now()
         payload: list[tuple] = []
         for raw in lines:
@@ -401,7 +275,7 @@ class Database:
         return await self._write(self._enqueue_sync, payload)
 
     def _enqueue_sync(self, payload: list[tuple]) -> int:
-        with self._store._connect() as conn:
+        with self._store.connection() as conn:
             # Уже проверенные в этом же прогоне переводим обратно в pending,
             # чтобы новый цикл их перепроверил, а не пропустил молча.
             cur = conn.executemany(
@@ -486,7 +360,7 @@ class Database:
             # второе соединение здесь взяло бы вторую блокировку записи.
             cur = conn.execute(sql, params)
             return cur.rowcount or 0
-        with self._store._connect() as own:
+        with self._store.connection() as own:
             cur = own.execute(sql, params)
             return cur.rowcount or 0
 
@@ -501,7 +375,7 @@ class Database:
 
     def _claim_batch_sync(self, size: int) -> list[QueueItem]:
         now = _now()
-        with self._store._connect() as conn:
+        with self._store.connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 # Сначала выбрасываем то, что проверять нечего: сервер
@@ -557,7 +431,7 @@ class Database:
         await self._write(self._complete_batch_sync, payload)
 
     def _complete_batch_sync(self, payload: list[tuple]) -> None:
-        with self._store._connect() as conn:
+        with self._store.connection() as conn:
             conn.executemany(
                 "UPDATE check_queue SET status = ?, updated_at = ?, last_error = ? "
                 "WHERE key = ?",
@@ -576,7 +450,7 @@ class Database:
         )
 
     def _requeue_stale_sync(self, statuses: list[str], now: str, clause: str) -> int:
-        with self._store._connect() as conn:
+        with self._store.connection() as conn:
             cur = conn.execute(
                 f"UPDATE check_queue SET status = ?, updated_at = ? WHERE {clause}",
                 [QUEUE_PENDING, now, *statuses],
@@ -598,7 +472,7 @@ class Database:
         return stats
 
     def _queue_stats_sync(self) -> list[sqlite3.Row]:
-        with self._store._connect() as conn:
+        with self._store.connection() as conn:
             return conn.execute(
                 "SELECT status, COUNT(*) AS n FROM check_queue GROUP BY status"
             ).fetchall()
@@ -611,7 +485,7 @@ class Database:
         )
 
     def _clear_queue_sync(self, statuses: list[str], clause: str) -> int:
-        with self._store._connect() as conn:
+        with self._store.connection() as conn:
             cur = conn.execute(f"DELETE FROM check_queue WHERE {clause}", statuses)
             return cur.rowcount
 
@@ -625,7 +499,7 @@ class Database:
         """
         if not rows:
             return 0
-        return await self._run(self._store.record_enrichment, list(rows))
+        return await self._write(self._store.record_enrichment, list(rows))
 
     async def record_results(self, rows: Sequence[dict]) -> None:
         """Перезаписывает базу по результатам проверки батча.
@@ -649,7 +523,7 @@ class Database:
         return await self._write(self._push_result_sync, _now(), blob)
 
     def _push_result_sync(self, now: str, blob: str) -> int:
-        with self._store._connect() as conn:
+        with self._store.connection() as conn:
             cursor = conn.execute(
                 "INSERT INTO result_queue (created_at, payload) VALUES (?, ?)",
                 (now, blob),
@@ -670,7 +544,7 @@ class Database:
         return out
 
     def _claim_results_sync(self, limit: int) -> list:
-        with self._store._connect() as conn:
+        with self._store.connection() as conn:
             return conn.execute(
                 "SELECT id, payload FROM result_queue WHERE applied = 0 "
                 "ORDER BY id ASC LIMIT ?",
@@ -690,7 +564,7 @@ class Database:
             cutoff = (
                 datetime.now(timezone.utc) - timedelta(days=days)
             ).isoformat(timespec="seconds")
-            with self._store._connect() as conn:
+            with self._store.connection() as conn:
                 cur = conn.execute(
                     "DELETE FROM result_queue WHERE applied = 1 AND created_at < ?",
                     (cutoff,),
@@ -703,7 +577,7 @@ class Database:
     async def result_stats(self) -> dict:
         """Сколько вердиктов ждёт записи."""
         def _count_sync() -> list:
-            with self._store._connect() as conn:
+            with self._store.connection() as conn:
                 return conn.execute(
                     "SELECT "
                     "COALESCE(SUM(CASE WHEN applied = 0 THEN 1 ELSE 0 END), 0) AS pending, "
@@ -732,7 +606,7 @@ class Database:
             await self.blacklist_unparsable(batch.unparsable)
         if batch.completed:
             items = [QueueItem(key=key, line="") for key in batch.completed]
-            skip = {_key_of(line) for line in batch.retry}
+            skip = {normalize_proxy_key(line) for line in batch.retry}
             await self.complete_batch(items, skip_keys=skip)
         await self._write(self._drop_result_sync, batch.id)
 
@@ -746,7 +620,7 @@ class Database:
         await self._write(self._fail_result_sync, batch_id, error[:500])
 
     def _fail_result_sync(self, batch_id: int, error: str) -> int:
-        with self._store._connect() as conn:
+        with self._store.connection() as conn:
             cursor = conn.execute(
                 "UPDATE result_queue SET applied = 1, error = ? WHERE id = ?",
                 (error, batch_id),
@@ -754,7 +628,7 @@ class Database:
             return cursor.rowcount or 0
 
     def _drop_result_sync(self, batch_id: int) -> int:
-        with self._store._connect() as conn:
+        with self._store.connection() as conn:
             cursor = conn.execute(
                 "DELETE FROM result_queue WHERE id = ?", (batch_id,),
             )
@@ -796,5 +670,5 @@ class Database:
 
     @property
     def store(self):
-        """Доступ к низкоуровневому ServerStore (CLI, API, миграции)."""
+        """Хранилище той же базы для синхронных операций чекеров и публикации."""
         return self._store
