@@ -16,7 +16,13 @@ class CheckerService(Service):
 
     def __init__(self, ctx, checkers=None) -> None:
         super().__init__(ctx)
-        self._checkers = checkers if checkers is not None else ctx.checkers
+        selected = checkers if checkers is not None else ctx.checkers
+        # browser_service живёт отдельным процессом (pipeline.browser_worker),
+        # а не в батче CheckStage.
+        self._checkers = [
+            checker for checker in selected
+            if getattr(checker, "name", "") != "browser_service"
+        ]
         # CheckStage сам ждёт новых заданий на пустой очереди.
         self.interval = None
         self._stage = None

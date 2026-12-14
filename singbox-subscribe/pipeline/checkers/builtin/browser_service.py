@@ -127,7 +127,10 @@ class BrowserServiceChecker(Checker):
                     refine.refine_lines, self.service, pending,
                     max_checks=self.max_checks, pause=self.pause,
                     cache=self._cache, logger=LOGGER,
-                    budget_seconds=self.budget_seconds,
+                    # Ограничение порции задаёт worker (--chunk), а не
+                    # enrich_timeout основного батча. Таймаут здесь снова
+                    # обрывал бы проверку после одного-двух серверов.
+                    budget_seconds=None,
                     timeout_ms=self.timeout_ms,
                     wait_seconds=(self.wait_seconds or None),
                     attempts=self.attempts,

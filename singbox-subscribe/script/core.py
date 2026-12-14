@@ -3,6 +3,7 @@
 import importlib
 import json
 import logging
+import os
 import re
 import socket
 import sys
@@ -747,7 +748,12 @@ def reserve_ports(count: int) -> list[int]:
     from config.settings import get_settings
 
     settings = get_settings().singbox
-    start, end = int(settings.port_range_start), int(settings.port_range_end)
+    # Отдельный браузерный процесс задаёт свой диапазон через окружение,
+    # чтобы не пересекаться с основным процессом проверки.
+    env_start = os.environ.get("SINGBOX_PORT_RANGE_START", "").strip()
+    env_end = os.environ.get("SINGBOX_PORT_RANGE_END", "").strip()
+    start = int(env_start) if env_start else int(settings.port_range_start)
+    end = int(env_end) if env_end else int(settings.port_range_end)
     if not (1 <= start <= end <= 65535):
         raise ValueError(f"Недопустимый диапазон портов sing-box: {start}–{end}")
     ports: list[int] = []

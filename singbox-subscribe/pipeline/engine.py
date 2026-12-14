@@ -57,7 +57,14 @@ class Pipeline:
             settings=self.settings, db=self.db, checkers=self.checkers, logger=self.logger,
         )
         self.discovery = DiscoveryStage(self.ctx)
-        self.check_stage = CheckStage(self.ctx, self.checkers)
+        # Браузер — отдельный долгоживущий процесс (pipeline.browser_worker).
+        # В батче он держал бы общий замок запуска sing-box и таймаут всего
+        # enrich_timeout; поэтому в CheckStage его не передаём.
+        batch_checkers = [
+            checker for checker in self.checkers
+            if getattr(checker, "name", "") != "browser_service"
+        ]
+        self.check_stage = CheckStage(self.ctx, batch_checkers)
         self.export_stage = ExportStage(self.ctx)
         self.report: dict[str, Any] = {}
 
@@ -160,7 +167,7 @@ class Pipeline:
 
     async def _cycle(self, *, discovery: bool, refill: bool, check: bool, publish: bool) -> dict:
         """Остановить проверку после последнего производителя и опустошения очереди."""
-        if not check or not self.checkers:
+        if not check or not self.check_stage.checkers:
             await self._produce(discovery, refill)
             return {"skipped": True}
 

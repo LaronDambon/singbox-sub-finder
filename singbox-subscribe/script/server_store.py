@@ -346,7 +346,8 @@ class ServerStore:
                 chunk = keys[i:i + 500]
                 placeholders = ",".join("?" * len(chunk))
                 for r in conn.execute(
-                    "SELECT key, line, stable, ping_ms, capabilities, country, protocol "
+                    "SELECT key, line, stable, ping_ms, capabilities, country, protocol, "
+                    "excluded, available "
                     f"FROM servers WHERE key IN ({placeholders})",
                     chunk,
                 ):
@@ -358,6 +359,8 @@ class ServerStore:
                         "capabilities": r["capabilities"] or "",
                         "country": r["country"] or "",
                         "protocol": r["protocol"] or "",
+                        "excluded": r["excluded"],
+                        "available": r["available"],
                     }
         return out
 
